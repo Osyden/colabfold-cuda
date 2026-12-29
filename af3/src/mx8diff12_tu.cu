@@ -637,6 +637,16 @@ static_assert(SM_2CTA <= 50176 && SM_BK128 <= 101376, "sm_120 smem budget");
 #ifndef LF_MX8_UP12
 #define LF_MX8_UP12 1        // 0: launchUpSwiglu's 128 x 128 tiles alone
 #endif
+#if LF_MX8DF12_2CTA_SM12
+static int deviceSmCount() {
+  int d = 0, n = 0;
+  if (cudaGetDevice(&d) != cudaSuccess || cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return 0;
+  }
+  return n;
+}
+#endif
 static bool sms70() {
   static const bool on = [] { int d = 0, n = 0; return cudaGetDevice(&d) == cudaSuccess && cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d) == cudaSuccess && n == 70; }();
   return on;
@@ -778,6 +788,26 @@ bool launchGemm(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const
     use2cta = best == two128;
   }
 #endif
+#if LF_MX8DF12_2CTA_SM12
+  // High-SM sm_120 (RTX 5090 170 SMs, RTX PRO 6000 188 SMs): when tiles > sms, 1-CTA BK128 spills
+  // into two waves whereas 2-CTA BK64 fits in one 2-CTA wave (0-ulp bit-exact). On Down (1536 -> 768),
+  // reuse 2-CTA 128x96 while t96 < 2 * sms (matching mx8df2 #1035). sms == 70 and 148 stay untouched.
+  const int sms = deviceSmCount();
+  if (sms >= 170 && tiles > sms) {
+#if LF_MX8_DOWN12
+    if (N == 768 && K == 1536) {
+      const int t96 = ((M + 127) / 128) * 8;
+      if (t96 < 2 * sms) {
+        if (!encode2D(&tmA, x8, K, M, 64u, 128u) || !encode2D(&tmB, w8, K, N, 64u, 96u)) return false;
+        mx8DiffGemmK<128, 96, 64, 2, 2, 3, 2, 4><<<(unsigned)t96, 128, gemmSmem<128, 96, 64, 3>(), stream>>>(
+            tmA, tmB, sfX, sfW, Y, M, N, K, Mp, Np, ldy, alpha, ovf);
+        return true;
+      }
+    }
+#endif
+    use2cta = true;
+  }
+#endif
   const uint32_t boxK = use2cta ? 64u : 128u;
   if (!encode2D(&tmA, x8, K, M, boxK, 128u) || !encode2D(&tmB, w8, K, N, boxK, 128u)) return false;
   if (use2cta) {
@@ -900,6 +930,10 @@ bool launchUpSwiglu(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, c
     }
     use2cta = two < one;
   }
+#endif
+#if LF_MX8DF12_2CTA_SM12
+  const int sms = deviceSmCount();
+  if (sms >= 170 && tiles > sms) use2cta = true;
 #endif
   const uint32_t boxK = use2cta ? 64u : 128u;
   if (!encode2D(&tmA, x8, K, M, boxK, 128u) || !encode2D(&tmB, w8, K, 2 * I, boxK, 128u)) return false;

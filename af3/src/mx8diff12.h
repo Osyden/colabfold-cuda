@@ -13,6 +13,9 @@
 #ifndef LF_MXFP8_DIFF_SM12
 #define LF_MXFP8_DIFF_SM12 1
 #endif
+#ifndef LF_MX8DF12_2CTA_SM12
+#define LF_MX8DF12_2CTA_SM12 1   // 1: sms >= 170 use 2-CTA when tiles > sms (launchGemm & launchUpSwiglu) and 128x96 Down when t96 < 2*sms; 0: stock
+#endif
 #if LF_MXFP8_DIFF_SM12
 #include <cstdint>
 #include <cstddef>
