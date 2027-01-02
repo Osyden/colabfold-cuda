@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
+#include <atomic>
 
 #ifndef LF_AF2_OPM90_MATRIX_EPILOGUE
 #define LF_AF2_OPM90_MATRIX_EPILOGUE 1
@@ -1817,13 +1818,36 @@ static void setSmem(const void* fn, int bytes, const char* name) {
   if (err != cudaSuccess) { fprintf(stderr, "opm90af2 cudaFuncSetAttribute(%s, %d) failed: %s\n", name, bytes, cudaGetErrorString(err)); exit(1); }
 }
 
+static int currentDevice() {
+  int dev = 0;
+  cudaError_t err = cudaGetDevice(&dev);
+  if (err != cudaSuccess) { fprintf(stderr, "opm90af2 cudaGetDevice failed: %s\n", cudaGetErrorString(err)); exit(1); }
+  return dev;
+}
+
+static int currentDeviceSms(int* outDev = nullptr) {
+  static std::atomic<int> cache[64]{};
+  const int dev = currentDevice();
+  if (outDev) *outDev = dev;
+  if (dev >= 0 && dev < 64) {
+    int cached = cache[dev].load(std::memory_order_relaxed);
+    if (cached > 0) return cached;
+  }
+  int sms = 0;
+  cudaError_t err = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+  if (err != cudaSuccess || sms <= 0) { fprintf(stderr, "opm90af2 cudaDeviceGetAttribute(sms) failed: %s\n", cudaGetErrorString(err)); exit(1); }
+  if (dev >= 0 && dev < 64) cache[dev].store(sms, std::memory_order_relaxed);
+  return sms;
+}
+
 void tu_runOpm8_3WgP8(const uint8_t* Lt8, const uint8_t* Rt8, const uint8_t* w8KMajor,
                       const float* bias, const float* norm, float* pair,
                       int n, int Sp, float down, float up,
                       cudaStream_t stream, unsigned* pvOvf,
                       const float* bLnS, const float* bLnO, const half* bW16, half* biasOut, int biasStride) {
-  static const int sms = [] { int dev, s; cudaGetDevice(&dev); cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev); return s; }();
-  static thread_local bool r0 = false, r1 = false;
+  int dev = -1;
+  const int sms = currentDeviceSms(&dev);
+  static thread_local int r0Dev = -1, r1Dev = -1;
   const int np24 = ((n + 23) / 24) * 24;
   Opm3WgParams p{};
   mkMap2d(&p.tmL, Lt8, (uint64_t)Sp, (uint64_t)(np24 / 8) * 256, 128, 64, true);
@@ -1837,10 +1861,10 @@ void tu_runOpm8_3WgP8(const uint8_t* Lt8, const uint8_t* Rt8, const uint8_t* w8K
   p.down = down; p.up = up;
   const unsigned grid = (unsigned)std::min(p.totalTiles, sms);
   if (biasOut && bLnS && bLnO && bW16) {
-    if (!r1) { setSmem((const void*)opm8Fused3WgP8K<true>, SMEM_3WG, "opm8Fused3WgP8K<true>"); r1 = true; }
+    if (r1Dev != dev) { setSmem((const void*)opm8Fused3WgP8K<true>, SMEM_3WG, "opm8Fused3WgP8K<true>"); r1Dev = dev; }
     opm8Fused3WgP8K<true><<<grid, 512, SMEM_3WG, stream>>>(p);
   } else {
-    if (!r0) { setSmem((const void*)opm8Fused3WgP8K<false>, SMEM_3WG, "opm8Fused3WgP8K<false>"); r0 = true; }
+    if (r0Dev != dev) { setSmem((const void*)opm8Fused3WgP8K<false>, SMEM_3WG, "opm8Fused3WgP8K<false>"); r0Dev = dev; }
     opm8Fused3WgP8K<false><<<grid, 512, SMEM_3WG, stream>>>(p);
   }
 }
@@ -1850,8 +1874,9 @@ void tu_runOpm16_3WgAf2(const half* Lt16, const half* Rt16, const half* wKMajor,
                         int n, int Sp, float down, float up,
                         cudaStream_t stream, unsigned* pvOvf,
                         const float* bLnS, const float* bLnO, const half* bW16, half* biasOut, int biasStride) {
-  static const int sms = [] { int dev, s; cudaGetDevice(&dev); cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev); return s; }();
-  static thread_local bool r0 = false, r1 = false;
+  int dev = -1;
+  const int sms = currentDeviceSms(&dev);
+  static thread_local int r0Dev = -1, r1Dev = -1;
   const int np24 = ((n + 23) / 24) * 24;
   Opm3WgParams p{};
   mkMap2d(&p.tmL, Lt16, (uint64_t)Sp, (uint64_t)(np24 / 8) * 256, 64, 64, false);
@@ -1865,10 +1890,10 @@ void tu_runOpm16_3WgAf2(const half* Lt16, const half* Rt16, const half* wKMajor,
   p.down = down; p.up = up;
   const unsigned grid = (unsigned)std::min(p.totalTiles, sms);
   if (biasOut && bLnS && bLnO && bW16) {
-    if (!r1) { setSmem((const void*)opm16Fused3WgAf2K<true>, SMEM_3WG, "opm16Fused3WgAf2K<true>"); r1 = true; }
+    if (r1Dev != dev) { setSmem((const void*)opm16Fused3WgAf2K<true>, SMEM_3WG, "opm16Fused3WgAf2K<true>"); r1Dev = dev; }
     opm16Fused3WgAf2K<true><<<grid, 512, SMEM_3WG, stream>>>(p);
   } else {
-    if (!r0) { setSmem((const void*)opm16Fused3WgAf2K<false>, SMEM_3WG, "opm16Fused3WgAf2K<false>"); r0 = true; }
+    if (r0Dev != dev) { setSmem((const void*)opm16Fused3WgAf2K<false>, SMEM_3WG, "opm16Fused3WgAf2K<false>"); r0Dev = dev; }
     opm16Fused3WgAf2K<false><<<grid, 512, SMEM_3WG, stream>>>(p);
   }
 }
@@ -1878,13 +1903,14 @@ void tu_runOpmInBf16_256(const __nv_bfloat16* msa, const float* lnS, const float
                          const float* mask, void* Lt, void* Rt,
                          int S, int Sp, int L, int Lp, bool outE8, float scL, float scR,
                          cudaStream_t stream) {
-  static thread_local bool r16 = false, r8 = false;
+  const int dev = currentDevice();
+  static thread_local int r16Dev = -1, r8Dev = -1;
   const dim3 grid((unsigned)(Lp / 8), (unsigned)(Sp / 64));
   if (outE8) {
-    if (!r8) { setSmem((const void*)opmIn256WgmmaK<true>, SMEM_IN256, "opmIn256WgmmaK<E8>"); r8 = true; }
+    if (r8Dev != dev) { setSmem((const void*)opmIn256WgmmaK<true>, SMEM_IN256, "opmIn256WgmmaK<E8>"); r8Dev = dev; }
     opmIn256WgmmaK<true><<<grid, 128, SMEM_IN256, stream>>>(msa, lnS, lnO, wl, wr, bl, br, mask, Lt, Rt, S, Sp, L, scL, scR);
   } else {
-    if (!r16) { setSmem((const void*)opmIn256WgmmaK<false>, SMEM_IN256, "opmIn256WgmmaK<F16>"); r16 = true; }
+    if (r16Dev != dev) { setSmem((const void*)opmIn256WgmmaK<false>, SMEM_IN256, "opmIn256WgmmaK<F16>"); r16Dev = dev; }
     opmIn256WgmmaK<false><<<grid, 128, SMEM_IN256, stream>>>(msa, lnS, lnO, wl, wr, bl, br, mask, Lt, Rt, S, Sp, L, scL, scR);
   }
 }
