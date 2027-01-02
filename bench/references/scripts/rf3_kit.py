@@ -42,12 +42,13 @@ for name in only:
     open(f"{work}/{name}_kit_{MODE}.log","w").write(p.stdout + p.stderr)
     ms = [float(x) for x in re.findall(r"H2H validation_step (\d+) ms", p.stdout + p.stderr)]
     if p.returncode or len(ms) < (1 if E2E else 2): print(name, "FAILED", (p.stdout + p.stderr)[-2000:]); continue
+    # Every measurement ends with a saved structure, as in if2_fast.py: a zero exit
+    # and a timing marker alone can still describe a run that saved no result.
+    if not any(q.is_file() and q.stat().st_size for q in out.rglob("*")
+               if q.name.lower().endswith((".cif", ".cif.gz", ".mmcif", ".mmcif.gz", ".pdb", ".pdb.gz"))):
+        print(name, "FAILED: no nonempty structure", flush=True)
+        continue
     if E2E:
-        # The end-to-end measurement ends with a saved structure, as in if2_fast.py.
-        if not any(q.is_file() and q.stat().st_size for q in out.rglob("*")
-                   if q.name.lower().endswith((".cif", ".cif.gz", ".mmcif", ".mmcif.gz", ".pdb", ".pdb.gz"))):
-            print(name, "FAILED: no nonempty structure", flush=True)
-            continue
         print("e2e rf3 kit", MODE, name, {"process_s": round(t, 1)}, flush=True)
         continue
     res[name] = {"process_s": round(t, 1), "first_ms": round(ms[0]), "warm_ms": round(ms[1]), "gpu_peak_mib": max(mem)}
