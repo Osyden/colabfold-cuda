@@ -4302,7 +4302,7 @@ inline bool tryLinI8(const TX* X, const half* wH, TOUT* Y, size_t rows, int in, 
   // while half-warp quantRowI8Half128K + 8-warp I8 V3 (fi64Fast) wins 1.55x A100 / 1.92x A30!
   if constexpr (std::is_same_v<TX, half>) {
 #if OL80_HAS_I8_V3
-    if (has80 && (cc == 80 || (cc >= 90 && cc != 120)) && rows > 8192 && out < 768 && !(in == 128 && out >= 512)) return false;
+    if (has80 && (cc == 80 || (cc >= 90 && cc != 120 && cc != 121)) && rows > 8192 && out < 768 && !(in == 128 && out >= 512)) return false;
 #else
     if (has80 && (cc == 80 || cc >= 90) && rows > 8192 && out < 768) return false;
 #endif
