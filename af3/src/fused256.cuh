@@ -12,6 +12,13 @@
 #include "kshard.h"
 #include "fusedtriangle.cuh"
 #include "liveplanes.cuh"
+// Ada, the 8-bit incoming product for 256 channels: four norm rounds instead of eight (#2508). Same files.
+#ifndef LF_TRIIN4_ADA
+#define LF_TRIIN4_ADA 0
+#endif
+#if LF_TRIIN4_ADA != 0 && LF_TRIIN4_ADA != 1
+#error "LF_TRIIN4_ADA must be 0 or 1"
+#endif
 #ifndef LF_NO_TOUT90
 #define LF_NO_TOUT90 0
 #endif
@@ -1372,7 +1379,7 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
     static_assert(R % XROUNDS == 0 && (R / XROUNDS) % 16 == 0 && (R / XROUNDS) % WARPS == 0, "whole warps' rows a round");
     // 64 normalized rows take 33,792 bytes. Borrow the weight stages
     // until the last warp has read its rows, then issue the first weight tile.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && defined(LF_TRIIN4_ADA) && LF_TRIIN4_ADA
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && LF_TRIIN4_ADA
     constexpr bool four = C == 256 && WARPS == 16 && XROUNDS == 8 && MT == 1 &&
                           !BIAS && !IS_TRIM16 && !IS_OSC && std::is_same_v<T2, half> &&
                           std::is_same_v<TA, __nv_fp8_e4m3> && std::is_same_v<PT, __nv_bfloat16>;

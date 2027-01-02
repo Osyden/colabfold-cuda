@@ -10,6 +10,13 @@
 //   -DLF_FG2R_L2_SM12=2 : 192x2 BK=48, 1 CTA/SM (66 KB SMEM, 12w, 0 spills, -13.1% @ L=1400 / -2.9% @ L=400, 0-ulp SHA-256 bit-exact!)
 #pragma once
 #include "wide_f8_sm12.h"
+// Ada, eight heads, 256 to 1,024 tokens: a block walks the heads of a row before the next row (#2507). Same files.
+#ifndef LF_GRID_HEADS_ADA
+#define LF_GRID_HEADS_ADA 0
+#endif
+#if LF_GRID_HEADS_ADA != 0 && LF_GRID_HEADS_ADA != 1
+#error "LF_GRID_HEADS_ADA must be 0 or 1"
+#endif
 #ifndef LF_FG2R_L2_SM12
 #define LF_FG2R_L2_SM12 1
 #endif
