@@ -102,14 +102,21 @@ inline const W8Tgt& weightTgt(const std::string& key, const half* w, int in, int
   unsigned hm = 0;
   CK(cudaMemcpyAsync(&hm, dm, 4, cudaMemcpyDeviceToHost, STREAM));
   CK(cudaStreamSynchronize(STREAM));
-  float mx; memcpy(&mx, &hm, 4);
-  int k = 0;
-  if (mx > 0.f) { while (mx * ldexpf(1.f, k + 1) <= tgtMax) ++k; while (mx * ldexpf(1.f, k) > tgtMax) --k; }
+  float scale = 1.f;
   W8Tgt r{};
-  r.inv = ldexpf(1.f, -k);
+  if ((hm & 0x7F800000u) == 0x7F800000u) {
+    scale = std::nanf("");
+    r.inv = std::nanf("");
+  } else {
+    float mx; memcpy(&mx, &hm, 4);
+    int k = 0;
+    if (mx > 0.f) { while (mx * ldexpf(1.f, k + 1) <= tgtMax) ++k; while (mx * ldexpf(1.f, k) > tgtMax) --k; }
+    scale = ldexpf(1.f, k);
+    r.inv = ldexpf(1.f, -k);
+  }
   f8m::F8* wt = wpool<f8m::F8>((size_t)in * out);
   dim3 g((out + 31) / 32, (in + 31) / 32), b(32, 8);
-  f8m::toF8TK<<<g, b, 0, STREAM>>>(w, wt, in, out, ldexpf(1.f, k));
+  f8m::toF8TK<<<g, b, 0, STREAM>>>(w, wt, in, out, scale);
   r.wt = wt;
   if (permW2) {
     uint8_t* p2 = wpool<uint8_t>((size_t)in * out);
