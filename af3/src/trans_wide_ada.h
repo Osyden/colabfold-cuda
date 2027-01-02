@@ -37,10 +37,18 @@ inline constexpr int wmFor(int C) {
   return (C == 320 || C == 384) ? 3 : 4;
 }
 
+// Optional C=256 schedule on Ada. Stage the FP32 scales in the same
+// asynchronous groups as their weights. No changes to the packed layout.
+#ifndef LF_ADA_STAGE_SCALES
+#define LF_ADA_STAGE_SCALES 0
+#endif
+__host__ __device__ inline constexpr bool stageScales(int C) { return LF_ADA_STAGE_SCALES && C == 256; }
+
 inline constexpr size_t smemFor(int C) {
   const size_t BM = (size_t)wmFor(C) * 16u;
   // Y[KC][BM][64] + w0[32*C] + w1[32*C] + H[BM*32] + maxTmp[BM*2*4]
-  const size_t body = BM * (size_t)C + 2u * 32u * (size_t)C + BM * 32u + BM * 8u;
+  const size_t body = BM * (size_t)C + 2u * 32u * (size_t)C + BM * 32u + BM * 8u
+                    + (stageScales(C) ? (C + 64u) * sizeof(float) : 0u);
   // Epilogue staging: (WM*2 warps) * 16 rows * 36 floats * 4 B
   const size_t epi = (size_t)(wmFor(C) * 2) * 16u * 36u * 4u;
   return body > epi ? body : epi;
