@@ -3312,8 +3312,9 @@ inline constexpr bool fg2r64Dense16Auto = false;
 #endif
 // Independent control for explicit --fp8 on a full A100. Same model bits
 // as DENSE16. Changes reduction order, so score this mode separately.
+// On for OpenBind-0: R43, six seeds, folded by FALSIFY.
 #ifndef LF_FG2R64_40K_DENSE8
-#define LF_FG2R64_40K_DENSE8 0
+#define LF_FG2R64_40K_DENSE8 1
 #endif
 #if LF_FG2R64_40K_DENSE8 < 0 || LF_FG2R64_40K_DENSE8 > 7
 #error "LF_FG2R64_40K_DENSE8 must be a mask from 0 to 7"
