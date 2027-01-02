@@ -238,3 +238,7 @@ template __global__ void widegemm80::triInBlockedGemm80K<512, __nv_fp8_e4m3, tru
 template __global__ void tri90::transIn90SRK<0, false>(const __grid_constant__ tri90::TParams);
 template __global__ void tri90::transIn90SRK<0, true>(const __grid_constant__ tri90::TParams);
 #endif
+#if defined(LF_ESM2_FLASH) && LF_ESM2_FLASH   // (ESM2 Flash attention: plm/esm2.cuh)
+template __global__ void flashGridHalf<64, 4, false, 48, false, 1, false, false>(__half const*, __half const*, int, float const*, __half*, int, int, unsigned long, bool, float, float const*, unsigned long, unsigned long, unsigned long, unsigned long, int, int, int);
+template __global__ void flashGridHalf<64, 4, true, 48, false, 1, false, false>(__half const*, __half const*, int, float const*, __half*, int, int, unsigned long, bool, float, float const*, unsigned long, unsigned long, unsigned long, unsigned long, int, int, int);
+#endif

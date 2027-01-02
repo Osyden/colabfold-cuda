@@ -24,6 +24,7 @@
 #endif
 #include "esmc_asvd.h"
 #include "esmc_dac.h"
+#include "masked_opt.cuh"
 
 #ifndef PLM_ESMC_OPT
 #define PLM_ESMC_OPT 1
@@ -1794,6 +1795,9 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
 #if LF_ESMC_ASVD
                       , const int* ids = nullptr
 #endif
+#if (LF_PLM_MASKED_OPT & 2)
+                      , float* preQkv = nullptr, const masked_m3c::CollapsePlan* finalCollapse = nullptr, float* diagOut = nullptr
+#endif
                       ) {
 #else
 inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const float2* cosSin = nullptr,
@@ -1801,6 +1805,9 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
                       const std::vector<EsmcChainBatch>* chainRuns = nullptr, bool forceChainFlash = false
 #if LF_ESMC_ASVD
                       , const int* ids = nullptr
+#endif
+#if (LF_PLM_MASKED_OPT & 2)
+                      , float* preQkv = nullptr, const masked_m3c::CollapsePlan* finalCollapse = nullptr, float* diagOut = nullptr
 #endif
                       ) {
 #endif
@@ -1834,10 +1841,20 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
   const bool flashHere = (useHalf || bf16) && (ESMC_ONE_CHAIN || segmented) && C == e.heads * 64 &&
                          !FLASH_QLO && !FLASH_QHI && flashFits && e.heads > 0 && e.heads <= 65535 &&
                          R <= (size_t)INT_MAX;
+#if (LF_PLM_MASKED_OPT & 2)
+  const bool m3cFinal = finalCollapse && finalCollapse->copies > 1 && diagOut && !afterAttention;
+  const bool fuseQkvEpi = !preQkv && !m3cFinal && fp8 && flashHere && cosSin && (C == 960 || C == 1152 || C == 2560);
+#else
   const bool fuseQkvEpi = fp8 && flashHere && cosSin && (C == 960 || C == 1152 || C == 2560);
+#endif
   float* qkv = nullptr;
   const float* qkvSw = nullptr;
   float* qkvSx = nullptr;
+#if (LF_PLM_MASKED_OPT & 2)
+  if (preQkv) {
+    qkv = preQkv;
+  } else
+#endif
   if (fp8) {
     auto* x8 = scratch<__nv_fp8_e4m3>("esmc.x8", R * std::max(C, e.ffn));
     float* sx = scratch<float>("esmc.x8scale", R);
@@ -1919,6 +1936,102 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
     ropeK<<<blocks((size_t)R * e.heads * 32), 256, 0, STREAM>>>(k, (int)R, e.heads, C);
   }
   bool ffnNormFp8Ready = false;
+#if (LF_PLM_MASKED_OPT & 2)
+  if (m3cFinal) {
+    const size_t Rd = (size_t)finalCollapse->copies;
+    masked_m3c::gatherDiagK<<<(unsigned)Rd, 256, 0, STREAM>>>(x, finalCollapse->maskPos, diagOut, finalCollapse->N, (int)Rd, C);
+    if (fp8) {
+      half* ctxd = scratch<half>("esmc.m3c.ctxd", Rd * C);
+      if (packedQkvg) {
+        half* qkvg = scratch<half>("esmc.qkvg", R * 4 * C);
+        masked_m3c::diagAttnK<half, half><<<dim3(e.heads, (unsigned)Rd), 128, 0, STREAM>>>(
+            qkvg, (size_t)4 * C, qkvg + C, (size_t)4 * C, qkvg + 2 * C, (size_t)4 * C,
+            finalCollapse->maskPos, ctxd, finalCollapse->N, e.heads, (int)Rd, 0.125f);
+      } else {
+        masked_m3c::diagAttnK<float, half><<<dim3(e.heads, (unsigned)Rd), 128, 0, STREAM>>>(
+            q, (size_t)C, k, (size_t)C, qkv + 2 * C, (size_t)3 * C,
+            finalCollapse->maskPos, ctxd, finalCollapse->N, e.heads, (int)Rd, 0.125f);
+      }
+      auto* x8 = scratch<__nv_fp8_e4m3>("esmc.x8", R * std::max(C, e.ffn));
+      float* sx = scratch<float>("esmc.x8scale", R);
+      float* sx2 = scratch<float>("esmc.x8scale2", R);
+      float* D = scratch<float>("esmc.fp8out", R * std::max(3 * C, 2 * e.ffn));
+      towerQuantX(ctxd, x8, sx2, Rd, C);
+      const float* sw = towerGemmFp8Raw(x8, B + "attn_out/weights", D, Rd, C, C);
+      if (!runLayerNormFp8(diagOut, nullptr, x8, sx, Rd, C, nullptr, nullptr, Cw(B + "ffn_norm/scale"), Cw(B + "ffn_norm/offset"),
+                           false, D, sx2, sw, 1.f / e.residualScale)) {
+        runTowerFp8Epilogue(D, diagOut, sx2, sw, Rd, C, 1.f / e.residualScale, 1.f);
+        half* xnh = scratch<half>("esmc.xnh", R * C);
+        layerNorm<half>(diagOut, xnh, Rd, C, Cw(B + "ffn_norm/scale"), Cw(B + "ffn_norm/offset"));
+        towerQuantX(xnh, x8, sx, Rd, C);
+      }
+      const float* sw1 = towerGemmFp8Raw(x8, B + "fc1/weights", D, Rd, C, 2 * e.ffn);
+      if (!runSwigluFp8(D, x8, sx2, Rd, e.ffn, sx, sw1)) {
+        float* h = scratch<float>("esmc.h", R * 2 * e.ffn);
+        half* gh = scratch<half>("esmc.gh", R * e.ffn);
+        runTowerFp8Epilogue(D, h, sx, sw1, Rd, 2 * e.ffn, 1.f, 0.f);
+        swigluK<half><<<blocks((e.ffn & 3) == 0 ? Rd * (size_t)(e.ffn >> 2) : Rd * e.ffn), 256, 0, STREAM>>>(h, gh, Rd, e.ffn);
+        towerQuantX(gh, x8, sx2, Rd, e.ffn);
+      }
+      const float* sw2 = towerGemmFp8Raw(x8, B + "fc2/weights", D, Rd, e.ffn, C);
+      runTowerFp8Epilogue(D, diagOut, sx2, sw2, Rd, C, 1.f / e.residualScale, 1.f);
+    } else if (useHalf) {
+      half* ctxd = scratch<half>("esmc.m3c.ctxd", Rd * C);
+      if (packedQkvg) {
+        half* qkvg = scratch<half>("esmc.qkvg", R * 4 * C);
+        masked_m3c::diagAttnK<half, half><<<dim3(e.heads, (unsigned)Rd), 128, 0, STREAM>>>(
+            qkvg, (size_t)4 * C, qkvg + C, (size_t)4 * C, qkvg + 2 * C, (size_t)4 * C,
+            finalCollapse->maskPos, ctxd, finalCollapse->N, e.heads, (int)Rd, 0.125f);
+      } else {
+        masked_m3c::diagAttnK<float, half><<<dim3(e.heads, (unsigned)Rd), 128, 0, STREAM>>>(
+            q, (size_t)C, k, (size_t)C, qkv + 2 * C, (size_t)3 * C,
+            finalCollapse->maskPos, ctxd, finalCollapse->N, e.heads, (int)Rd, 0.125f);
+      }
+      towerGemmPre(ctxd, B + "attn_out/weights", diagOut, Rd, C, C, 1.f, 1.f / e.residualScale);
+      half* xnh = scratch<half>("esmc.xnh", R * C);
+      layerNorm<half>(diagOut, xnh, Rd, C, Cw(B + "ffn_norm/scale"), Cw(B + "ffn_norm/offset"));
+      float* h = scratch<float>("esmc.h", R * 2 * e.ffn);
+      towerGemmPre(xnh, B + "fc1/weights", h, Rd, C, 2 * e.ffn);
+      half* gh = scratch<half>("esmc.gh", R * e.ffn);
+      swigluK<half><<<blocks((e.ffn & 3) == 0 ? Rd * (size_t)(e.ffn >> 2) : Rd * e.ffn), 256, 0, STREAM>>>(h, gh, Rd, e.ffn);
+      towerGemmPre(gh, B + "fc2/weights", diagOut, Rd, e.ffn, C, 1.f, 1.f / e.residualScale);
+    } else if (bf16) {
+      auto* ctxd = scratch<__nv_bfloat16>("esmc.m3c.ctxdb", Rd * C);
+      if (packedQkvg) {
+        half* qkvg = scratch<half>("esmc.qkvg", R * 4 * C);
+        masked_m3c::diagAttnK<half, __nv_bfloat16><<<dim3(e.heads, (unsigned)Rd), 128, 0, STREAM>>>(
+            qkvg, (size_t)4 * C, qkvg + C, (size_t)4 * C, qkvg + 2 * C, (size_t)4 * C,
+            finalCollapse->maskPos, ctxd, finalCollapse->N, e.heads, (int)Rd, 0.125f);
+      } else {
+        masked_m3c::diagAttnK<float, __nv_bfloat16><<<dim3(e.heads, (unsigned)Rd), 128, 0, STREAM>>>(
+            q, (size_t)C, k, (size_t)C, qkv + 2 * C, (size_t)3 * C,
+            finalCollapse->maskPos, ctxd, finalCollapse->N, e.heads, (int)Rd, 0.125f);
+      }
+      linear(ctxd, diagOut, Rd, C, C, towerKey(B + "attn_out/weights"), false, 1.f, 1.f / e.residualScale);
+      auto* xnb = scratch<__nv_bfloat16>("esmc.xnb", R * C);
+      layerNorm<__nv_bfloat16>(diagOut, xnb, Rd, C, Cw(B + "ffn_norm/scale"), Cw(B + "ffn_norm/offset"));
+      float* h = scratch<float>("esmc.h", R * 2 * e.ffn);
+      linear(xnb, h, Rd, C, 2 * e.ffn, towerKey(B + "fc1/weights"));
+      auto* gb = scratch<__nv_bfloat16>("esmc.gb", R * e.ffn);
+      swigluK<__nv_bfloat16><<<blocks((e.ffn & 3) == 0 ? Rd * (size_t)(e.ffn >> 2) : Rd * e.ffn), 256, 0, STREAM>>>(h, gb, Rd, e.ffn);
+      linear(gb, diagOut, Rd, e.ffn, C, towerKey(B + "fc2/weights"), false, 1.f, 1.f / e.residualScale);
+    } else {
+      float* ctxd = scratch<float>("esmc.m3c.ctxdf", Rd * C);
+      masked_m3c::diagAttnK<float, float><<<dim3(e.heads, (unsigned)Rd), 128, 0, STREAM>>>(
+          q, (size_t)C, k, (size_t)C, qkv + 2 * C, (size_t)3 * C,
+          finalCollapse->maskPos, ctxd, finalCollapse->N, e.heads, (int)Rd, 0.125f);
+      towerGemm(ctxd, B + "attn_out/weights", diagOut, Rd, C, C, 1.f, 1.f / e.residualScale, false);
+      float* xn = scratch<float>("esmc.xn", R * C);
+      layerNorm<float>(diagOut, xn, Rd, C, Cw(B + "ffn_norm/scale"), Cw(B + "ffn_norm/offset"));
+      float* h = scratch<float>("esmc.h", R * 2 * e.ffn);
+      float* gv = scratch<float>("esmc.g", R * e.ffn);
+      towerGemm(xn, B + "fc1/weights", h, Rd, C, 2 * e.ffn, 0.f, 1.f, false);
+      swigluK<float><<<blocks((e.ffn & 3) == 0 ? Rd * (size_t)(e.ffn >> 2) : Rd * e.ffn), 256, 0, STREAM>>>(h, gv, Rd, e.ffn);
+      towerGemm(gv, B + "fc2/weights", diagOut, Rd, e.ffn, C, 1.f, 1.f / e.residualScale, false);
+    }
+    return;
+  }
+#endif
   if (flashHere) {
     half* qkvg = scratch<half>("esmc.qkvg", R * 4 * C);
     if (!packedQkvg) esmcPackQkvgK<<<blocks(R * C), 256, 0, STREAM>>>(q, k, qkv, qkvg, R, C);
@@ -2131,7 +2244,11 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
 inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::function<void(int, const float*)>& onState,
                       float* shimXn = nullptr, const float* shimScale = nullptr, const float* shimOffset = nullptr,
                       int lastState = -1, bool singleChain = false, bool matchFold = false,
-                      const int* pos = nullptr, const std::vector<EsmcChainBatch>* extRuns = nullptr) {
+                      const int* pos = nullptr, const std::vector<EsmcChainBatch>* extRuns = nullptr
+#if (LF_PLM_MASKED_OPT & 2)
+                      , const masked_m3c::CollapsePlan* maskedCollapse = nullptr
+#endif
+                      ) {
 #if LF_ESMC_DAC
   esmc_dac::DispatchReport dacReport;
 #endif
@@ -2154,7 +2271,16 @@ inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::
     }
   }
   float* x = scratch<float>("esmc.x", R * C);
+#if (LF_PLM_MASKED_OPT & 2)
+  const bool m3cOn = maskedCollapse && maskedCollapse->copies > 1 && lastState < 0 && !shimXn &&
+                     maskedCollapse->N * maskedCollapse->copies == (int)R && e.layers >= 2 &&
+                     C == e.heads * 64;
+  if (!m3cOn) {
+    embedK<<<blocks((C & 3) == 0 ? R * (size_t)(C >> 2) : R * C), 256, 0, STREAM>>>(ids, W(towerKey("embed/weights")), x, (int)R, C);
+  }
+#else
   embedK<<<blocks((C & 3) == 0 ? R * (size_t)(C >> 2) : R * C), 256, 0, STREAM>>>(ids, W(towerKey("embed/weights")), x, (int)R, C);
+#endif
   if (!shimXn && lastState == 0) { onState(0, x); return; }
   bool useHalf = FAST;
   towerFp8Decide(e.layers, C, e.ffn, lastState);
@@ -2163,10 +2289,62 @@ inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::
   if (pos) esmcRopeTablePosK<<<blocks(R * 32), 256, 0, STREAM>>>(cosSin, pos, (int)R);
   else esmcRopeTableK<<<blocks(R * 32), 256, 0, STREAM>>>(cosSin, (int)R);
   const bool foldNorm = shimXn || matchFold;
+#if (LF_PLM_MASKED_OPT & 2)
+  float* diagX = m3cOn ? scratch<float>("esmc.m3c.diagx", (size_t)maskedCollapse->copies * C) : nullptr;
+  float* diagLast = m3cOn ? scratch<float>("esmc.m3c.diaglast", (size_t)maskedCollapse->copies * C) : nullptr;
+  auto runM3cLayer0 = [&]() -> float* {
+    const size_t Rc = (size_t)maskedCollapse->N + 1;
+    float* xc = scratch<float>("esmc.m3c.xc", Rc * C);
+    float* qkvc = scratch<float>("esmc.m3c.qkvc", Rc * 3 * C);
+    float* qkvFull = scratch<float>("esmc.qkv", R * 3 * C);
+    embedK<<<blocks((C & 3) == 0 ? Rc * (size_t)(C >> 2) : Rc * C), 256, 0, STREAM>>>(
+        maskedCollapse->wtCompact, W(towerKey("embed/weights")), xc, (int)Rc, C);
+    const std::string B0 = "blocks/0/";
+    if (fp8) {
+      auto* x8 = scratch<__nv_fp8_e4m3>("esmc.x8", R * std::max(C, e.ffn));
+      float* sx = scratch<float>("esmc.x8scale", R);
+      float* D = scratch<float>("esmc.fp8out", R * std::max(3 * C, 2 * e.ffn));
+      if (!runLayerNormFp8(xc, nullptr, x8, sx, Rc, C, nullptr, nullptr, Cw(B0 + "attn_norm/scale"), Cw(B0 + "attn_norm/offset"), false)) {
+        half* xnh = scratch<half>("esmc.xnh", R * C);
+        layerNorm<half>(xc, xnh, Rc, C, Cw(B0 + "attn_norm/scale"), Cw(B0 + "attn_norm/offset"));
+        towerQuantX(xnh, x8, sx, Rc, C);
+      }
+      const float* sw = towerGemmFp8Raw(x8, B0 + "qkv/weights", D, Rc, C, 3 * C);
+      runTowerFp8Epilogue(D, qkvc, sx, sw, Rc, 3 * C, 1.f, 0.f);
+    } else if (useHalf) {
+      half* xnh = scratch<half>("esmc.xnh", R * C);
+      layerNorm<half>(xc, xnh, Rc, C, Cw(B0 + "attn_norm/scale"), Cw(B0 + "attn_norm/offset"));
+      towerGemmPre(xnh, B0 + "qkv/weights", qkvc, Rc, C, 3 * C);
+    } else {
+      float* xn = scratch<float>("esmc.xn", R * C);
+      layerNorm<float>(xc, xn, Rc, C, Cw(B0 + "attn_norm/scale"), Cw(B0 + "attn_norm/offset"));
+      towerGemm(xn, B0 + "qkv/weights", qkvc, Rc, C, 3 * C, 0.f, 1.f, false);
+    }
+    masked_m3c::expandLayer0K<<<dim3((unsigned)maskedCollapse->N, (unsigned)maskedCollapse->copies), 256, 0, STREAM>>>(
+        xc, qkvc, maskedCollapse->maskPos, x, qkvFull, maskedCollapse->N, maskedCollapse->copies, C);
+    return qkvFull;
+  };
+#endif
 #if LF_PLM_ESMC_SLAB_DIRECT
   const bool useFc2Fuse = fp8 && (LF_ESMC_FC2_LN_FUSE != 0);
   EsmcPending pend{};
   for (int l = 0; l < e.layers; ++l) {
+#if (LF_PLM_MASKED_OPT & 2)
+    if (m3cOn && l == 0) {
+      float* preQkv0 = runM3cLayer0();
+      onState(0, x);
+      esmcBlock(e, x, seq, 0, cosSin, foldNorm, {}, false, activeRuns, nullptr, useExt
+#if LF_ESMC_ASVD
+                , ids
+#endif
+                , preQkv0, nullptr, nullptr);
+      continue;
+    }
+    const bool isM3cFinal = m3cOn && (l == e.layers - 1);
+    if (isM3cFinal) flushEsmcPending(pend, x);
+#else
+    constexpr bool isM3cFinal = false;
+#endif
     if (shimXn || (matchFold && l != lastState)) {
       std::string B = "blocks/" + std::to_string(l) + "/";
       if (fp8) {
@@ -2199,16 +2377,37 @@ inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::
     }
     onState(l, x);
     if (l == lastState) return;
-    const bool nextCanFuse = useFc2Fuse && (l + 1 < e.layers) && (shimXn || (matchFold && l + 1 != lastState));
+    const bool nextCanFuse = !isM3cFinal && useFc2Fuse && (l + 1 < e.layers) && (shimXn || (matchFold && l + 1 != lastState));
+#if (LF_PLM_MASKED_OPT & 2)
+    esmcBlock(e, x, seq, l, cosSin, foldNorm, {}, false, activeRuns, nextCanFuse ? &pend : nullptr, useExt
+#if LF_ESMC_ASVD
+              , ids
+#endif
+              , nullptr, isM3cFinal ? maskedCollapse : nullptr, isM3cFinal ? diagX : nullptr);
+#else
     esmcBlock(e, x, seq, l, cosSin, foldNorm, {}, false, activeRuns, nextCanFuse ? &pend : nullptr, useExt
 #if LF_ESMC_ASVD
               , ids
 #endif
               );
+#endif
   }
   flushEsmcPending(pend, x);
 #else
   for (int l = 0; l < e.layers; ++l) {
+#if (LF_PLM_MASKED_OPT & 2)
+    if (m3cOn && l == 0) {
+      float* preQkv0 = runM3cLayer0();
+      onState(0, x);
+      esmcBlock(e, x, seq, 0, cosSin, foldNorm, {}, false, activeRuns, useExt
+#if LF_ESMC_ASVD
+                , ids
+#endif
+                , preQkv0, nullptr, nullptr);
+      continue;
+    }
+    const bool isM3cFinal = m3cOn && (l == e.layers - 1);
+#endif
     if (shimXn || (matchFold && l != lastState)) {
       std::string B = "blocks/" + std::to_string(l) + "/";
       if (fp8) {
@@ -2233,11 +2432,26 @@ inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::
     }
     onState(l, x);
     if (l == lastState) return;
+#if (LF_PLM_MASKED_OPT & 2)
+    esmcBlock(e, x, seq, l, cosSin, foldNorm, {}, false, activeRuns, useExt
+#if LF_ESMC_ASVD
+              , ids
+#endif
+              , nullptr, isM3cFinal ? maskedCollapse : nullptr, isM3cFinal ? diagX : nullptr);
+#else
     esmcBlock(e, x, seq, l, cosSin, foldNorm, {}, false, activeRuns, useExt
 #if LF_ESMC_ASVD
               , ids
 #endif
               );
+#endif
+  }
+#endif
+#if (LF_PLM_MASKED_OPT & 2)
+  if (m3cOn) {
+    layerNorm(diagX, diagLast, (size_t)maskedCollapse->copies, C, W(towerKey("final_norm/scale")), nullptr);
+    onState(e.layers, diagLast);
+    return;
   }
 #endif
   float* last = scratch<float>("esmc.last", R * C);

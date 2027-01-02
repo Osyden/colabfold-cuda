@@ -108,6 +108,10 @@ struct EsmcReplay {
   const float* output = nullptr;
   float* earlier = nullptr;
   size_t length = 0, consecutive = 0;
+#if LF_PLM_MASKED_OPT
+  int copies = 0;
+  bool maskedMode = false;
+#endif
 
   EsmcReplay() = default;
   EsmcReplay(const EsmcReplay&) = delete;
@@ -119,13 +123,21 @@ struct EsmcReplay {
     earlier = nullptr;
   }
 
-  void reset(size_t next = 0) {
+  void reset(size_t next = 0
+#if LF_PLM_MASKED_OPT
+             , int nextCopies = 0, bool nextMasked = false
+#endif
+             ) {
     if (exec) CK(cudaGraphExecDestroy(exec));
     exec = nullptr;
     output = nullptr;
     releaseCopies();
     length = next;
     consecutive = 0;
+#if LF_PLM_MASKED_OPT
+    copies = nextCopies;
+    maskedMode = nextMasked;
+#endif
   }
 
   template<class Forward> void capture(Forward forward, size_t extra) {
@@ -206,43 +218,127 @@ static int maskedGroup(int n) {
   return (n + batches - 1) / batches;
 }
 
+#if (LF_PLM_MASKED_OPT & 1)
+// M3a: Plan adaptive masked batch copy count (4096..8192 wrapped tokens) BEFORE allocating plm.ids,
+// avoiding groupRoom() scratch release UAF and keeping EsmcReplay synchronized to (n, copies).
+static int planMaskedCopies(int n, bool esm2Model, int C, int ffn, bool graph) {
+  if (!FAST || n <= 1) return 1;
+  const int N = n + 2;
+  const int budgets[] = {8192, 4096, 2048, 1024};
+  for (int bTok : budgets) {
+    const int limit = std::min(n, std::max(1, bTok / N));
+    const int batches = (n + limit - 1) / limit;
+    const int copies = (n + batches - 1) / batches;
+    if (copies <= 1) continue;
+    const size_t R = (size_t)copies * N;
+    if (esm2Model) {
+      const size_t scratchBytes = R * (size_t)(13 * C + 65) * sizeof(float) + (size_t)n * C * sizeof(float);
+      const size_t extra = (size_t)4 * C * C * sizeof(__half) + (size_t)(C / 64) * N * N * sizeof(float);
+      if (esm2::groupRoom(scratchBytes + extra)) return copies;
+    } else {
+      if (!esmcChainFlashReady(R, C / 64, C)) continue;
+      // Conservative ESM-C scratch estimate: x, qkv, qkvg(half), fp8out/h + graph headroom.
+      const size_t perRowF = (size_t)(6 * C + 2 * ffn + 64) * sizeof(float);
+      const size_t need = R * perRowF + (size_t)n * C * sizeof(float) + (graph ? ((size_t)256 << 20) : 0);
+      if (roomFor(need, {"plm.masked.ids", "plm.masked.pos", "plm.masked.wt", "plm.masked.mpos", "plm.chain",
+                         "esmc.x", "esmc.qkv", "esmc.qkvg", "esmc.fp8out", "esmc.h", "esmc.rope",
+                         "esmc.x8", "esmc.x8scale", "esmc.x8scale2", "esmc.ctxh", "esmc.last"})) {
+        return copies;
+      }
+    }
+  }
+  return 1;
+}
+#endif
+
 // Keep each masked copy independent. Gather just the diagonal rows on device
 // and apply the head once per record, outside any tower graph.
 static void writeMasked(const masked::Head& head, const int* tokens, int n, const esm2::Tower& t, int ffn, int layers,
-                        bool graph, EsmcReplay& replay, FILE* file) {
+                        bool graph, EsmcReplay& replay, FILE* file
+#if (LF_PLM_MASKED_OPT & 1)
+                        , int plannedCopies = 0
+#endif
+                        ) {
   const int C = head.width, N = n + 2;
   const bool esm2Model = t.layers != 0;
+#if (LF_PLM_MASKED_OPT & 1)
+  int copies = plannedCopies > 0 ? plannedCopies : maskedGroup(n);
+#else
   int copies = maskedGroup(n);
+#endif
   // External runs require segmented attention. Fall back to one copy when it cannot launch.
   if (!esm2Model && copies > 1 && !esmcChainFlashReady(copies * N, C / 64, C)) copies = 1;
+#if LF_PLM_MASKED_OPT
+  if (graph && (replay.length != (size_t)n || replay.copies != copies || !replay.maskedMode)) {
+    replay.reset((size_t)n, copies, true);
+  }
+#endif
   std::vector<EsmcChainBatch> runs;
   if (!esm2Model && copies > 1) runs.push_back({0, N, (size_t)copies});
+#if (LF_PLM_MASKED_OPT & 2)
+  const bool m3c = copies > 1 && layers >= 2 && C == (C / 64) * 64 &&
+                   !(esm2Model && (!PLM_ESM2_OPT || LF_ESM2_FP8_ENABLED));
+  int* wtCompact = m3c ? esm2::cacheScratch<int>("plm.masked.wt", N + 1) : nullptr;
+  int* maskPos = m3c ? esm2::cacheScratch<int>("plm.masked.mpos", copies) : nullptr;
+  if (m3c) masked_m3c::buildWtMaskIdsK<<<blocks(N + 1), 256, 0, STREAM>>>(tokens, wtCompact, N);
   int* positions = runs.empty() ? nullptr : scratch<int>("plm.masked.pos", copies * N);
+  if (m3c && !runs.empty()) masked_m3c::fillWrappedPosK<<<blocks(copies * N), 256, 0, STREAM>>>(positions, N, copies);
+  masked_m3c::CollapsePlan plan{wtCompact, maskPos, N, copies};
+#else
+  constexpr bool m3c = false;
+  int* positions = runs.empty() ? nullptr : scratch<int>("plm.masked.pos", copies * N);
+#endif
   int* ids = esm2::cacheScratch<int>("plm.masked.ids", copies * N);
   float* states = esm2::cacheScratch<float>("plm.masked.states", (size_t)n * C);
-  float* last = esm2Model ? esm2::cacheScratch<float>("plm.last", (size_t)copies * n * C) : nullptr;
+  float* last = esm2Model ? esm2::cacheScratch<float>("plm.last", m3c ? (size_t)copies * C : (size_t)copies * n * C) : nullptr;
   int* chain = esm2Model ? nullptr : scratch<int>("plm.chain", copies * N);
   if (chain) CK(cudaMemsetAsync(chain, 0, copies * N * sizeof(int), STREAM));
   Esmc e{copies * N, C, C/64, ffn, layers, 0, (float)sqrt(layers/36.)};
   for (int first = 0; first < n; first += copies) {
+#if (LF_PLM_MASKED_OPT & 2)
+    if (m3c) {
+      masked_m3c::fillMaskPosK<<<blocks(copies), 256, 0, STREAM>>>(maskPos, N, first, copies);
+    } else {
+      masked::maskK<<<blocks(copies * N), 256, 0, STREAM>>>(tokens, ids, N, first, copies, positions);
+    }
+#else
     masked::maskK<<<blocks(copies * N), 256, 0, STREAM>>>(tokens, ids, N, first, copies, positions);
+#endif
     if (esm2Model) {
+#if (LF_PLM_MASKED_OPT & 2)
+      esm2::embedChain(t, ids, n, last, -1, {}, copies, /*oneMask=*/true, m3c ? wtCompact : nullptr, m3c ? maskPos : nullptr);
+#else
       esm2::embedChain(t, ids, n, last, -1, {}, copies, /*oneMask=*/true);
+#endif
     } else {
       auto forward = [&] {
+#if (LF_PLM_MASKED_OPT & 2)
+        esmcTower(e, ids, chain, [&](int k, const float* x) {
+          if (k == layers) replay.output = m3c ? x : (x + C);
+        }, nullptr, nullptr, nullptr, -1, /*singleChain=*/true, /*matchFold=*/true, positions, &runs, m3c ? &plan : nullptr);
+#else
         esmcTower(e, ids, chain, [&](int k, const float* x) {
           if (k == layers) replay.output = x + C;
         }, nullptr, nullptr, nullptr, -1, /*singleChain=*/true, /*matchFold=*/true, positions, &runs);
+#endif
       };
       if (graph && ++replay.consecutive == 2) replay.capture(forward, 0);
       if (replay.exec) CK(cudaGraphLaunch(replay.exec, STREAM));
       else forward();
     }
-    // ESM2 strips BOS and EOS. ESM-C returns a wrapped row for every token.
+    const int liveCopies = std::min(copies, n - first);
     const float* x = esm2Model ? last : replay.output;
+#if (LF_PLM_MASKED_OPT & 2)
+    if (m3c) {
+      CK(cudaMemcpyAsync(states + (size_t)first * C, x, (size_t)liveCopies * C * sizeof(float),
+                         cudaMemcpyDeviceToDevice, STREAM));
+      continue;
+    }
+#endif
+    // ESM2 strips BOS and EOS. ESM-C returns a wrapped row for every token.
     size_t pitch = (esm2Model ? n + 1 : N + 1) * (size_t)C * sizeof(float);
     CK(cudaMemcpy2DAsync(states + (size_t)first * C, C * sizeof(float), x + (size_t)first * C, pitch,
-                         C * sizeof(float), std::min(copies, n - first), cudaMemcpyDeviceToDevice, STREAM));
+                         C * sizeof(float), liveCopies, cudaMemcpyDeviceToDevice, STREAM));
   }
   head.write(states, n, file);
 }
@@ -663,8 +759,30 @@ static int run(int argc, char** argv) {
     auto& r = records[first];
     if (esm2Model) esm2::admitW16(true);          // (a group that gave the expanded weights up for its buffers does not make them again)
     const int chains = esm2Model && !head && layer > 0 ? esm2Group(records, first, width) : 1;
-    if (graph && replay.length != r.sequence.size()) replay.reset(r.sequence.size());
     const int n = (int)r.sequence.size();
+#if (LF_PLM_MASKED_OPT & 1)
+    const int plannedCopies = head ? planMaskedCopies(n, esm2Model, width, ffn, graph) : 0;
+#endif
+#if LF_PLM_MASKED_OPT
+    if (graph && (replay.length != (size_t)n || replay.maskedMode != (head != nullptr) ||
+                  (head && replay.copies != (
+#if (LF_PLM_MASKED_OPT & 1)
+                      plannedCopies
+#else
+                      maskedGroup(n)
+#endif
+                      )))) {
+      replay.reset((size_t)n, head ? (
+#if (LF_PLM_MASKED_OPT & 1)
+          plannedCopies
+#else
+          maskedGroup(n)
+#endif
+          ) : 0, head != nullptr);
+    }
+#else
+    if (graph && replay.length != r.sequence.size()) replay.reset(r.sequence.size());
+#endif
     std::vector<int> tokens;
     tokens.reserve(chains * (n + 2));
     for (int i = 0; i < chains; ++i) {
@@ -674,12 +792,20 @@ static int run(int argc, char** argv) {
     }
     first += chains;
     // The last group has no reuse for newly expanded weights.
+#if (LF_PLM_MASKED_OPT & 1)
+    if (esm2Model && first == records.size() && (!head || plannedCopies == n))
+#else
     if (esm2Model && first == records.size() && (!head || maskedGroup(n) == n))
+#endif
       esm2::admitW16(false);
     int* ids = esm2::cacheScratch<int>("plm.ids", tokens.size());
     CK(cudaMemcpyAsync(ids, tokens.data(), tokens.size()*sizeof(int), cudaMemcpyHostToDevice, STREAM));
     if (head) {
+#if (LF_PLM_MASKED_OPT & 1)
+      writeMasked(*head, ids, n, esm2T, ffn, layers, graph, replay, files[layer], plannedCopies);
+#else
       writeMasked(*head, ids, n, esm2T, ffn, layers, graph, replay, files[layer]);
+#endif
       continue;
     }
     const size_t count = (size_t)n * width;
