@@ -24,6 +24,8 @@
 #define LF_AF2_FAST_POST 1
 #endif
 
+#if LF_AF2_FAST_POST
+
 #if defined(__x86_64__) && !defined(__CUDA_ARCH__)
 #if defined(__CUDACC__) && defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 13 && !defined(_AMXTILEINTRIN_H_INCLUDED)
 #define _AMXTILEINTRIN_H_INCLUDED 1  // (nvcc 12.4 does not know GCC 13's AMX builtins; nothing here uses AMX)
@@ -216,6 +218,7 @@ struct CharBuf {
 
   char* ensureExtra(char* cur, size_t extra) {
     const size_t used = (size_t)(cur - data.get());
+    size = used;
     if (used + extra <= cap) return cur;
     reserveUninit(used + extra);
     return data.get() + used;
@@ -277,7 +280,10 @@ inline void renderMatrixRowsAvx512(CharBuf& dst, const float* values, int n, int
     if (n > 0) out -= 2;
     *out++ = ']';
   }
-  if (closeBracket) *out++ = ']';
+  if (closeBracket) {
+    out = dst.ensureExtra(out, 2u);
+    *out++ = ']';
+  }
   dst.size = (size_t)(out - dst.data.get());
 }
 #if defined(__GNUC__) && !defined(__clang__)
@@ -338,7 +344,10 @@ inline void renderMatrixRowsAvx2(CharBuf& dst, const float* values, int n, int i
     if (n > 0) out -= 2;
     *out++ = ']';
   }
-  if (closeBracket) *out++ = ']';
+  if (closeBracket) {
+    out = dst.ensureExtra(out, 2u);
+    *out++ = ']';
+  }
   dst.size = (size_t)(out - dst.data.get());
 }
 #if defined(__GNUC__) && !defined(__clang__)
@@ -382,7 +391,10 @@ LF_AF2_POST_O3 inline void renderMatrixRowsScalar(CharBuf& dst, const float* val
     if (n > 0) out -= 2;
     *out++ = ']';
   }
-  if (closeBracket) *out++ = ']';
+  if (closeBracket) {
+    out = dst.ensureExtra(out, 2u);
+    *out++ = ']';
+  }
   dst.size = (size_t)(out - dst.data.get());
 }
 
@@ -1544,3 +1556,5 @@ inline void writeRawConfidencesFile(const std::string& path, const float* plddt,
 }
 
 }  // namespace af2_post
+
+#endif  // LF_AF2_FAST_POST

@@ -670,6 +670,59 @@ static size_t runConfidenceParityTests(const TempDirGuard& tmpDir) {
     ConfScenario allNanPae = makeScenario(rng, "all_nan_pae", 33, 2, false, false, false, true, false, false, false);
     std::fill(allNanPae.pae.begin(), allNanPae.pae.end(), std::numeric_limits<float>::quiet_NaN());
     scenarios.push_back(std::move(allNanPae));
+
+    // Regression for CharBuf::ensureExtra grow-after-prefix: constant 20.0f matrices at lengths 3, 7, 23
+    // (and every small length 1..33) where tail 64-byte/elem reservation exceeds initial 7-byte/elem cap.
+    for (int Lc : {3, 7, 23}) {
+      ConfScenario c20 = makeScenario(rng, "const_20_L" + std::to_string(Lc), Lc, (Lc >= 7 ? 2 : 1),
+                                      false, false, true, true, (Lc >= 7), false, false);
+      std::fill(c20.plddt.begin(), c20.plddt.end(), 20.0f);
+      std::fill(c20.contact.begin(), c20.contact.end(), 20.0f);
+      std::fill(c20.pae.begin(), c20.pae.end(), 20.0f);
+      c20.mean = 20.0;
+      // Direct check of Scalar / AVX2 / AVX-512 matrix renderers against matrixjson::matrixText2
+      std::string refMat;
+      refAppendMatrix2(refMat, c20.pae.data(), Lc);
+      af2_post::detail::CharBuf bScalar;
+      af2_post::detail::renderMatrixRowsScalar(bScalar, c20.pae.data(), Lc, 0, Lc, true, true);
+      assertByteIdentical(refMat, std::string(bScalar.data.get(), bScalar.size),
+                          ("renderMatrixRowsScalar const20 L=" + std::to_string(Lc)).c_str());
+#if LF_AF2_POST_X86 && (defined(__GNUC__) || defined(__clang__))
+      if (__builtin_cpu_supports("avx2")) {
+        af2_post::detail::CharBuf bAvx2;
+        af2_post::detail::renderMatrixRowsAvx2(bAvx2, c20.pae.data(), Lc, 0, Lc, true, true);
+        assertByteIdentical(refMat, std::string(bAvx2.data.get(), bAvx2.size),
+                            ("renderMatrixRowsAvx2 const20 L=" + std::to_string(Lc)).c_str());
+      }
+      if (__builtin_cpu_supports("avx512f")) {
+        af2_post::detail::CharBuf bAvx512;
+        af2_post::detail::renderMatrixRowsAvx512(bAvx512, c20.pae.data(), Lc, 0, Lc, true, true);
+        assertByteIdentical(refMat, std::string(bAvx512.data.get(), bAvx512.size),
+                            ("renderMatrixRowsAvx512 const20 L=" + std::to_string(Lc)).c_str());
+      }
+#endif
+      scenarios.push_back(std::move(c20));
+    }
+
+    // Direct CharBuf grow-after-prefix test & shared raw "%.9g" writer mid-stream growth test
+    // (values like -1.23456789e-38f expand to 17 chars + ", " = 19 bytes > 14-byte initial estimate).
+    {
+      af2_post::detail::CharBuf cb;
+      cb.reserveUninit(8);
+      char* p = cb.data.get();
+      std::memcpy(p, "[[PREFIX", 8);
+      p += 8;
+      p = cb.ensureExtra(p, 256);
+      std::memcpy(p, ":SUFFIX]]", 9);
+      p += 9;
+      cb.size = (size_t)(p - cb.data.get());
+      assertByteIdentical("[[PREFIX:SUFFIX]]", std::string(cb.data.get(), cb.size), "CharBuf direct grow-after-prefix");
+
+      ConfScenario rawGrow = makeScenario(rng, "raw_writer_grow_after_prefix", 23, 2, false, false, true, true, true, false, false);
+      std::fill(rawGrow.plddt.begin(), rawGrow.plddt.end(), -1.23456789e-38f);
+      std::fill(rawGrow.pae.begin(), rawGrow.pae.end(), -1.23456789e-38f);
+      scenarios.push_back(std::move(rawGrow));
+    }
   }
 
   const std::string refStem = tmpDir.dir + "/ref";
