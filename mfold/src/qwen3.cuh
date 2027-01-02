@@ -41,6 +41,13 @@
 #error "LF_MFOLD_GQA_8R must be 0 or 1"
 #endif
 
+#ifndef LF_MFOLD_ELEM_EXACT
+#define LF_MFOLD_ELEM_EXACT 0
+#endif
+#if LF_MFOLD_ELEM_EXACT != 0 && LF_MFOLD_ELEM_EXACT != 1
+#error "LF_MFOLD_ELEM_EXACT must be 0 or 1"
+#endif
+
 namespace mfold {
 
 struct Config {
@@ -1143,7 +1150,7 @@ __global__ void stashKvK(const float* __restrict__ qkv, float* __restrict__ K, f
   V[dst] = row[(heads + kvHeads) * D + rest];
 }
 
-#if LF_MFOLD_FUSE_F32
+#if LF_MFOLD_FUSE_F32 || LF_MFOLD_ELEM_EXACT
 // Preserve rmsNormK's per-thread sum order. Cache up to 2048 columns at 256 threads,
 // then reload only the remaining columns from the updated residual.
 __global__ void addRmsNormF32K(float* __restrict__ x, const float* __restrict__ d, float* __restrict__ y,
@@ -1187,7 +1194,72 @@ __global__ void addRmsNormF32K(float* __restrict__ x, const float* __restrict__ 
   }
   for (int c = threadIdx.x + REG_C * blockDim.x; c < C; c += blockDim.x) yr[c] = xr[c] * inv * scale[c];
 }
+#endif
 
+#if LF_MFOLD_ELEM_EXACT
+// 0-ULP bit-exact 1-warp-per-head Q/K RMSNorm + RoPE + K/V stash for D == 64.
+// Preserves qkNormRopeK's exact 2-warp reduction order (s0 over lanes 0..31, s1 over 32..63),
+// non-contracted (s0 + s1) / 64.f + eps, and exact FMA contraction order in rotate_half.
+// 1 block = 1 row, 256 threads = 8 warps. Zero SMEM, zero __syncthreads().
+__global__ void qkNormRopeStashWarpD64K(float* __restrict__ qkv, float* __restrict__ K, float* __restrict__ V,
+                                        const float* __restrict__ qScale, const float* __restrict__ kScale,
+                                        const float2* __restrict__ cosSin, int heads, int kvHeads, int slot0,
+                                        float eps) {
+  constexpr int D = 64, HALF = 32;
+  const int r = blockIdx.x;
+  const int warp = threadIdx.x >> 5;
+  const int d = threadIdx.x & 31;
+  const int nWarps = blockDim.x >> 5;
+  const int stride = (heads + 2 * kvHeads) * D;
+  float* row = qkv + (size_t)r * stride;
+
+  const float2 cs = cosSin[(size_t)r * HALF + d];
+  const float qs0 = qScale[d], qs1 = qScale[d + HALF];
+
+  for (int h = warp; h < heads; h += nWarps) {
+    float* p = row + (size_t)h * D;
+    float v0 = p[d], v1 = p[d + HALF];
+    float s0 = v0 * v0, s1 = v1 * v1;
+    #pragma unroll
+    for (int o = 16; o; o >>= 1) {
+      s0 += __shfl_down_sync(0xffffffffu, s0, o);
+      s1 += __shfl_down_sync(0xffffffffu, s1, o);
+    }
+    float inv = (d == 0) ? rsqrtf(__fadd_rn((s0 + s1) * (1.f / 64.f), eps)) : 0.f;
+    inv = __shfl_sync(0xffffffffu, inv, 0);
+    float n0 = v0 * inv * qs0;
+    float n1 = v1 * inv * qs1;
+    p[d]        = __fmaf_rn(-n1, cs.y, __fmul_rn(n0, cs.x));
+    p[d + HALF] = __fmaf_rn(n0, cs.y, __fmul_rn(n1, cs.x));
+  }
+
+  const float ks0 = kScale[d], ks1 = kScale[d + HALF];
+  float* kDstRow = K + (size_t)(slot0 + r) * kvHeads * D;
+  float* vDstRow = V + (size_t)(slot0 + r) * kvHeads * D;
+  for (int kh = warp; kh < kvHeads; kh += nWarps) {
+    const float* kp = row + (size_t)(heads + kh) * D;
+    const float* vp = row + (size_t)(heads + kvHeads + kh) * D;
+    float v0 = kp[d], v1 = kp[d + HALF];
+    float vv0 = vp[d], vv1 = vp[d + HALF];
+    float s0 = v0 * v0, s1 = v1 * v1;
+    #pragma unroll
+    for (int o = 16; o; o >>= 1) {
+      s0 += __shfl_down_sync(0xffffffffu, s0, o);
+      s1 += __shfl_down_sync(0xffffffffu, s1, o);
+    }
+    float inv = (d == 0) ? rsqrtf(__fadd_rn((s0 + s1) * (1.f / 64.f), eps)) : 0.f;
+    inv = __shfl_sync(0xffffffffu, inv, 0);
+    float n0 = v0 * inv * ks0;
+    float n1 = v1 * inv * ks1;
+    kDstRow[(size_t)kh * D + d]        = __fmaf_rn(-n1, cs.y, __fmul_rn(n0, cs.x));
+    kDstRow[(size_t)kh * D + d + HALF] = __fmaf_rn(n0, cs.y, __fmul_rn(n1, cs.x));
+    vDstRow[(size_t)kh * D + d]        = vv0;
+    vDstRow[(size_t)kh * D + d + HALF] = vv1;
+  }
+}
+#endif
+
+#if LF_MFOLD_FUSE_F32
 // Attention reads only Q from qkv. Each K block owns the corresponding cache slot for both K and V.
 __global__ void qkNormRopeStashF32K(float* __restrict__ qkv, float* __restrict__ K, float* __restrict__ V,
                                     const float* __restrict__ qScale, const float* __restrict__ kScale,
@@ -1270,14 +1342,26 @@ inline void forward(const Config& c, const int* ids, int rows, float* K, float* 
   // One thread per component and full warps for the shuffle. Keep the original two warps for D <= 64.
   const unsigned qkThreads = D <= 64 ? 64u : 32u * blocks(D, 32);
   for (int l = 0; l < c.layers; ++l) {
-#if LF_MFOLD_FUSE_F32
+#if LF_MFOLD_FUSE_F32 || LF_MFOLD_ELEM_EXACT
     if (l == 0) rmsNormK<<<rows, 256, 0, STREAM>>>(x, xn, blockW(l, "attnNorm"), rows, C, c.rmsEps);
 #else
     rmsNormK<<<rows, 256, 0, STREAM>>>(x, xn, blockW(l, "attnNorm"), rows, C, c.rmsEps);
 #endif
     gemm(xn, blockW(l, "qkv"), qkv, rows, C, qkvCols);
     dim3 g(rows, c.heads + c.kvHeads);
-#if LF_MFOLD_FUSE_F32
+#if LF_MFOLD_ELEM_EXACT
+    float* Kl = K + l * layerStride;
+    float* Vl = V + l * layerStride;
+    if (D == 64) {
+      qkNormRopeStashWarpD64K<<<rows, 256, 0, STREAM>>>(
+          qkv, Kl, Vl, blockW(l, "qNorm"), blockW(l, "kNorm"), cosSin, c.heads, c.kvHeads, slot0, c.rmsEps);
+    } else {
+      qkNormRopeK<<<g, qkThreads, D * sizeof(float), STREAM>>>(qkv, blockW(l, "qNorm"), blockW(l, "kNorm"), cosSin,
+                                                               rows, c.heads, c.kvHeads, D, c.rmsEps);
+      stashKvK<<<blocks((size_t)rows * c.kvHeads * D), 256, 0, STREAM>>>(qkv, Kl, Vl, rows, c.heads, c.kvHeads, D,
+                                                                         slot0);
+    }
+#elif LF_MFOLD_FUSE_F32
     float* Kl = K + l * layerStride;
     float* Vl = V + l * layerStride;
     qkNormRopeStashF32K<<<g, qkThreads, D * sizeof(float), STREAM>>>(
@@ -1342,7 +1426,7 @@ inline void forward(const Config& c, const int* ids, int rows, float* K, float* 
                                              c.kvHeads * D, scale);
     }
     gemm(ctx, blockW(l, "attnOut"), proj, rows, c.heads * D, C);
-#if LF_MFOLD_FUSE_F32
+#if LF_MFOLD_FUSE_F32 || LF_MFOLD_ELEM_EXACT
     addRmsNormF32K<<<rows, 256, 0, STREAM>>>(x, proj, xn, blockW(l, "ffnNorm"), C, c.rmsEps);
 #else
     addK<<<blocks((size_t)rows * C), 256, 0, STREAM>>>(x, proj, (size_t)rows * C);
@@ -1358,7 +1442,7 @@ inline void forward(const Config& c, const int* ids, int rows, float* K, float* 
     swigluK<float><<<blocks((size_t)rows * c.inter), 256, 0, STREAM>>>(mlp, gate, rows, c.inter);
 #endif
     gemm(gate, blockW(l, "mlpDown"), proj, rows, c.inter, C);
-#if LF_MFOLD_FUSE_F32
+#if LF_MFOLD_FUSE_F32 || LF_MFOLD_ELEM_EXACT
     // The next layer still needs all rows until its K/V cache has been written.
     if (l + 1 < c.layers || logits) {
       const float* norm = l + 1 < c.layers ? blockW(l + 1, "attnNorm") : Wt(c, "finalNorm");
@@ -1371,7 +1455,7 @@ inline void forward(const Config& c, const int* ids, int rows, float* K, float* 
 #endif
   }
   if (logits) {
-#if LF_MFOLD_FUSE_F32
+#if LF_MFOLD_FUSE_F32 || LF_MFOLD_ELEM_EXACT
     if (c.layers == 0) rmsNormK<<<rows, 256, 0, STREAM>>>(x, xn, Wt(c, "finalNorm"), rows, C, c.rmsEps);
 #else
     rmsNormK<<<rows, 256, 0, STREAM>>>(x, xn, Wt(c, "finalNorm"), rows, C, c.rmsEps);
