@@ -9125,7 +9125,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           // warps per SM instead of sixteen.
           // (448: LF_GOUTW448. 512 and heads of 64, Chai-1's: LF_GOUTW_MORE. Nothing below reads the head width, runGated8 writes g8
           // for both; they wait for an accuracy score of their own. goutw90.cuh)
-          const bool gwMore = (C == 512 || D == 64) && LF_GOUTW_MORE;
+          const bool gwMore = (C == 512 && (LF_GOUTW_MORE || LF_GOUTW_MORE512)) || (D == 64 && (LF_GOUTW_MORE || LF_GOUTW_MORE_D64));
           bool sizeOk = prs >= (size_t)LF_GOUTW_MINPRS;
 #if LF_GOUTW_SHORT
           // prs is local to a chunk. Never lower the floor for a partial

@@ -61,8 +61,19 @@
 #if LF_GOUTW90 && LF_GOUTW_SHORT && defined(LF_AF3_MAIN_TU)
 namespace goutw90 { inline LF_TLS int shortWidth = 0; }
 #endif
+// LF_GOUTW_MORE named two unrelated shapes at once, 512 channels and heads of 64, and they measure
+// opposite signs, so no single score could ever settle both: turning it on to take the 512 win also
+// took the D == 64 loss. Each shape now has its own switch and waits for its own score, as 384 and
+// 448 do below, rather than being folded into a neighbour's (PLUMB, #8112920102). LF_GOUTW_MORE is
+// kept as an umbrella so a build that already sets it means exactly what it did before.
 #ifndef LF_GOUTW_MORE
-#define LF_GOUTW_MORE 0      // (512 channels, OpenDDE-v2 and IntelliFold-2, trunk -0.3% at 1,000 tokens; and heads of 64, Chai-1: slower, +0.6 to +0.8% on GENIE's H100)
+#define LF_GOUTW_MORE 0      // (both shapes below at once; the historical switch)
+#endif
+#ifndef LF_GOUTW_MORE512
+#define LF_GOUTW_MORE512 0   // (512 channels, OpenDDE-v2 and IntelliFold-2: trunk -0.32% at 1,000 and -0.41% at 1,200 tokens, warm ABBA on GENIE's H100, no arm overlap. Output bytes change)
+#endif
+#ifndef LF_GOUTW_MORE_D64
+#define LF_GOUTW_MORE_D64 0  // (heads of 64, Chai-1: no gain. +0.42% whole fold at 1,000 tokens on GENIE's H100, arms overlapping; WARP earlier measured +0.6 to +0.8%)
 #endif
 #ifndef LF_GOUTW448
 #define LF_GOUTW448 0        // (448 channels, the weights a slab at a time)
