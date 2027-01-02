@@ -59,9 +59,12 @@ __device__ __forceinline__ bool p16x2NonFinite(uint32_t u) {
 }
 
 #if TWA_F32_DEV
+template<bool BypassL1>
 __device__ __forceinline__ void cpAsync16(void* dst, const void* src) {
   const uint32_t a = (uint32_t)__cvta_generic_to_shared(dst);
-  asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" :: "r"(a), "l"(src) : "memory");
+  if constexpr (BypassL1)
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(a), "l"(src) : "memory");
+  else asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" :: "r"(a), "l"(src) : "memory");
 }
 __device__ __forceinline__ void cpCommit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
 template <int N> __device__ __forceinline__ void cpWait() {
@@ -312,7 +315,16 @@ transWideAdaK(const P16* x, P16* dst,
   }
 
   // Weight loaders: 100% coalesced 16B cp.async into bank-conflict-free SMEM slabs.
-  auto loadW1 = [&](uint8_t* dstSm, const uint8_t* srcG) {
+  constexpr bool stage = stageScales(C);
+  // The maxTmp barrier precedes reuse of both W1 scales. The end-of-chunk
+  // barrier protects W2 scales until the last warp has consumed them.
+  float* scale2 = maxTmp + BM * 2;
+  float* scale1 = stage ? scale2 + C : nullptr;
+  auto loadW1 = [&](uint8_t* dstSm, const uint8_t* srcG, int ch, int side) {
+    if constexpr (stage) {
+      if (tid < 8) cpAsync16<true>(scale1 + side * 32 + tid * 4,
+                                   w1Inv + side * I + ch * 32 + tid * 4);
+    }
 #pragma unroll
     for (int it = 0; it < W_ITERS; ++it) {
       const int u = it * NTH + tid;
@@ -321,19 +333,22 @@ transWideAdaK(const P16* x, P16* dst,
         const int rem = u & 127;
         const int r = rem >> 2;
         const int c16 = rem & 3;
-        cpAsync16(dstSm + (size_t)kc * 2048u + swz64_1b(r, c16), srcG + (size_t)u * 16u);
+        cpAsync16<stage>(dstSm + (size_t)kc * 2048u + swz64_1b(r, c16), srcG + (size_t)u * 16u);
       }
     }
     cpCommit();
   };
-  auto loadW2 = [&](uint8_t* dstSm, const uint8_t* srcG) {
+  auto loadW2 = [&](uint8_t* dstSm, const uint8_t* srcG, int ch) {
+    if constexpr (stage) {
+      if (tid < C / 4) cpAsync16<true>(scale2 + tid * 4, w2Inv + (size_t)ch * C + tid * 4);
+    }
 #pragma unroll
     for (int it = 0; it < W_ITERS; ++it) {
       const int u = it * NTH + tid;
       if ((W_CHUNKS16 % NTH) == 0 || u < W_CHUNKS16) {
         const int r = u >> 1;
         const int c16 = u & 1;
-        cpAsync16(dstSm + swz32_1b(r, c16), srcG + (size_t)u * 16u);
+        cpAsync16<stage>(dstSm + swz32_1b(r, c16), srcG + (size_t)u * 16u);
       }
     }
     cpCommit();
@@ -355,14 +370,18 @@ transWideAdaK(const P16* x, P16* dst,
   const int ld_r = lane & 15, ld_k = lane >> 4;
   const int wb_r = lane & 7, qm = lane >> 3;
   const int nch = I >> 5;
-  const float2* w1aInv2 = reinterpret_cast<const float2*>(w1Inv);
-  const float2* w1bInv2 = reinterpret_cast<const float2*>(w1Inv + I);
+  const float2* w1aInv2 = reinterpret_cast<const float2*>(stage ? scale1 : w1Inv);
+  const float2* w1bInv2 = reinterpret_cast<const float2*>(stage ? scale1 + 32 : w1Inv + I);
 
-  loadW1(w0, w1_8);
+  auto readScale = [](const float2* p) {
+    if constexpr (stage) return *p;
+    else return __ldg(p);
+  };
+  loadW1(w0, w1_8, 0, 0);
 
   for (int ch = 0; ch < nch; ++ch) {
     // Prefetch W1b[ch] into w1 while W1a[ch] finishes in w0.
-    loadW1(w1, w1_8 + ((size_t)ch * 2u + 1u) * W_BYTES);
+    loadW1(w1, w1_8 + ((size_t)ch * 2u + 1u) * W_BYTES, ch, 1);
     cpWait<1>();
     __syncthreads();
 
@@ -384,7 +403,7 @@ transWideAdaK(const P16* x, P16* dst,
 
     // W1a finished reading w0 -> prefetch W2[ch] into w0 while W1b[ch] runs from w1.
     __syncthreads();
-    loadW2(w0, w2_8 + (size_t)ch * W_BYTES);
+    loadW2(w0, w2_8 + (size_t)ch * W_BYTES, ch);
     cpWait<1>();
     __syncthreads();
 
@@ -405,12 +424,12 @@ transWideAdaK(const P16* x, P16* dst,
     }
 
     // 3. Rescale W1a/W1b -> exact FP32 SwiGLU + exact FP32 block-32 dynamic E4M3 quantization into H_sm[BM][32].
-    const int col0 = ch * 32 + wn * 16 + t * 2;
+    const int col0 = (stage ? 0 : ch * 32) + wn * 16 + t * 2;
     const int col1 = col0 + 8;
-    const float2 wa0 = __ldg(w1aInv2 + (col0 >> 1));
-    const float2 wa1 = __ldg(w1aInv2 + (col1 >> 1));
-    const float2 wb0 = __ldg(w1bInv2 + (col0 >> 1));
-    const float2 wb1 = __ldg(w1bInv2 + (col1 >> 1));
+    const float2 wa0 = readScale(w1aInv2 + (col0 >> 1));
+    const float2 wa1 = readScale(w1aInv2 + (col1 >> 1));
+    const float2 wb0 = readScale(w1bInv2 + (col0 >> 1));
+    const float2 wb1 = readScale(w1bInv2 + (col1 >> 1));
 
     const float hLo0 = siluFast(fa[0][0] * yInv0 * wa0.x) * (fb[0][0] * yInv0 * wb0.x);
     const float hLo1 = siluFast(fa[0][1] * yInv0 * wa0.y) * (fb[0][1] * yInv0 * wb0.y);
@@ -441,7 +460,7 @@ transWideAdaK(const P16* x, P16* dst,
     __syncthreads();
 
     // Prefetch W1a[ch+1] into w1 while quantizing H_sm (overlaps with W2[ch] wait too).
-    if (ch + 1 < nch) loadW1(w1, w1_8 + ((size_t)(ch + 1) * 2u) * W_BYTES);
+    if (ch + 1 < nch) loadW1(w1, w1_8 + ((size_t)(ch + 1) * 2u) * W_BYTES, ch + 1, 0);
 
     const float max32Lo = fmaxf(mLo, maxTmp[(myRow0 + g) * 2 + (wn ^ 1)]);
     const float max32Hi = fmaxf(mHi, maxTmp[(myRow0 + g + 8) * 2 + (wn ^ 1)]);
@@ -466,14 +485,14 @@ transWideAdaK(const P16* x, P16* dst,
     ldsm4(ha, H_sm + swz32_1b(myRow0 + ld_r, ld_k));
 
     // 4. W2: [16, 32] x [HALF_C, 32]^T -> exact FP32 accumulation into acc[0..NTO-1]
-    const float2* w2InvCh2 = reinterpret_cast<const float2*>(w2Inv + (size_t)ch * (size_t)C + wn * HALF_C);
+    const float2* w2InvCh2 = reinterpret_cast<const float2*>((stage ? scale2 : w2Inv + (size_t)ch * C) + wn * HALF_C);
 #pragma unroll
     for (int j = 0; j < NTO; j += 2) {
       uint32_t b[4];
       const int rowW = wn * HALF_C + j * 8 + (qm >> 1) * 8 + wb_r;
       ldsm4(b, w0 + swz32_1b(rowW, qm & 1));
-      const float2 ws0 = __ldg(w2InvCh2 + ((j * 8 + t * 2) >> 1));
-      const float2 ws1 = __ldg(w2InvCh2 + (((j + 1) * 8 + t * 2) >> 1));
+      const float2 ws0 = readScale(w2InvCh2 + ((j * 8 + t * 2) >> 1));
+      const float2 ws1 = readScale(w2InvCh2 + (((j + 1) * 8 + t * 2) >> 1));
       float d0[4] = {0.f, 0.f, 0.f, 0.f};
       float d1[4] = {0.f, 0.f, 0.f, 0.f};
       mma8f(d0, ha, b[0], b[1]);
