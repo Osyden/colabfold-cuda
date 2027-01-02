@@ -1068,11 +1068,19 @@ __global__ void packE8K(const half* w, uint8_t* out, float scale, int N, int K, 
 #else
 ;
 #endif
-__global__ void absMaxBitsK(const half* w, size_t n, int* out)
+__global__ void absMaxBitsK(const half* w, size_t n, unsigned* out)
 #if LF_OWN(0)
 {
-  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) { const float a = fabsf(__half2float(w[i])); atomicMax(out, __float_as_int(a)); }
+  unsigned m = 0u;
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+    const unsigned a = __float_as_uint(__half2float(w[i])) & 0x7FFFFFFFu;
+    if (a > m) m = a;
+  }
+  for (int o = 16; o; o >>= 1) {
+    const unsigned v = __shfl_xor_sync(~0u, m, o);
+    if (v > m) m = v;
+  }
+  if ((threadIdx.x & 31) == 0 && m != 0u) atomicMax(out, m > 0x7F800000u ? 0x7FC00000u : m);
 }
 #else
 ;
@@ -1081,7 +1089,7 @@ LF_ONCE_T std::pair<const uint8_t*, float> packGoE8(const half* wKm)
 #if LF_BODY_T
 {
   static LF_TLS std::unordered_map<const half*, std::pair<uint8_t*, float>> cache;
-  static LF_TLS int* dMx = nullptr;
+  static LF_TLS unsigned* dMx = nullptr;
   static LF_TLS bool hooked = false;
   if (!hooked) {
     FORGET_HOOKS.push_back([] {
@@ -1093,14 +1101,19 @@ LF_ONCE_T std::pair<const uint8_t*, float> packGoE8(const half* wKm)
   }
   auto it = cache.find(wKm);
   if (it != cache.end()) return it->second;
-  if (!dMx) CK(keptMalloc(&dMx, sizeof(int)));
-  CK(cudaMemsetAsync(dMx, 0, sizeof(int), STREAM));
+  if (!dMx) CK(keptMalloc(&dMx, sizeof(unsigned)));
+  CK(cudaMemsetAsync(dMx, 0, sizeof(unsigned), STREAM));
   absMaxBitsK<<<(unsigned)((128 * 128 + 255) / 256), 256, 0, STREAM>>>(wKm, 128 * 128, dMx);
-  int bits = 0;
-  CK(cudaMemcpyAsync(&bits, dMx, sizeof(int), cudaMemcpyDeviceToHost, STREAM));
+  unsigned bits = 0u;
+  CK(cudaMemcpyAsync(&bits, dMx, sizeof(unsigned), cudaMemcpyDeviceToHost, STREAM));
   CK(cudaStreamSynchronize(STREAM));
-  float v = 0.f; memcpy(&v, &bits, 4);
-  const float sc = v > 0.f ? exp2f(floorf(log2f(448.f / v))) : 1.f;
+  float sc = 1.f;
+  if ((bits & 0x7F800000u) == 0x7F800000u) {
+    sc = std::nanf("");
+  } else {
+    float v = 0.f; memcpy(&v, &bits, 4);
+    if (v > 0.f) sc = exp2f(floorf(log2f(448.f / v)));
+  }
   uint8_t* dst = nullptr;
   CK(keptMalloc(&dst, 128 * 128));
   packE8K<<<(unsigned)((128 * 128 + 255) / 256), 256, 0, STREAM>>>(wKm, dst, sc, 128, 128, 128, 0, 128);
@@ -1120,24 +1133,32 @@ __global__ void packQkvE8PrK(const half* __restrict__ src, int ldN, int n0,
   const int n = (int)blockIdx.x, k = (int)threadIdx.x;
   const float w = __half2float(src[(size_t)k * ldN + (size_t)(n0 + n)]);
   const float a = g[k] * w;
-  float mx = fabsf(a), bi = b[k] * w;
+  unsigned mx = __float_as_uint(a) & 0x7FFFFFFFu;
+  float bi = b[k] * w;
 #pragma unroll
   for (int o = 16; o; o >>= 1) {
-    mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
+    const unsigned vm = __shfl_xor_sync(~0u, mx, o);
+    if (vm > mx) mx = vm;
     bi += __shfl_xor_sync(~0u, bi, o);
   }
-  __shared__ float sMx[4], sBi[4], sA[128];
+  __shared__ unsigned sMx[4];
+  __shared__ float sBi[4], sA[128];
   sA[k] = a;
   if ((k & 31) == 0) { sMx[k >> 5] = mx; sBi[k >> 5] = bi; }
   __syncthreads();
-  const float rowMx = fmaxf(fmaxf(sMx[0], sMx[1]), fmaxf(sMx[2], sMx[3]));
+  unsigned rowBits = sMx[0];
+  if (sMx[1] > rowBits) rowBits = sMx[1];
+  if (sMx[2] > rowBits) rowBits = sMx[2];
+  if (sMx[3] > rowBits) rowBits = sMx[3];
+  const bool nonFin = (rowBits & 0x7F800000u) == 0x7F800000u;
+  const float rowMx = __uint_as_float(rowBits);
   const float rowBi = sBi[0] + sBi[1] + sBi[2] + sBi[3];
-  const float sc = (rowMx > 0.f) ? (448.f / rowMx) : 1.f;
+  const float sc = nonFin ? nanf("") : ((rowMx > 0.f) ? (448.f / rowMx) : 1.f);
   const int ch = (k & ~15) + 8 * ((k & 3) >> 1) + 2 * ((k >> 2) & 3) + (k & 1);
   const __nv_fp8_e4m3 e(sA[ch] * sc);
   dstW[(size_t)n * 128u + k] = *reinterpret_cast<const uint8_t*>(&e);
   if (k == 0) {
-    dstInvSc[n] = (rowMx > 0.f) ? (rowMx * (1.f / (448.f * 32.f))) : (1.f / 32.f);
+    dstInvSc[n] = nonFin ? nanf("") : ((rowMx > 0.f) ? (rowMx * (1.f / (448.f * 32.f))) : (1.f / 32.f));
     const float sh = (n >= 128 && n < 256) ? kShift : ((n >= 256 && n < 384) ? vShift : 0.f);
     if (dstVCorr && n >= 256 && n < 384) {
       dstBi[n] = sh;
@@ -7510,8 +7531,9 @@ LF_ONCE_T bool runGateTrans(const half* gathered, const half* Wout, const float*
   // seed, 87.91 -> 85.40 over twelve on 6MRR without an alignment, where AlphaFold 3 loses 0.29)
   struct W8 { uint8_t* w1 = nullptr; uint8_t* w2 = nullptr; uint8_t* w1p = nullptr; float s1 = 1.f, s2 = 1.f; };
   static LF_TLS std::map<const half*, W8> w8made;
+  static LF_TLS unsigned* w8Mx = nullptr;
   static LF_TLS bool w8hook = false;
-  if (!w8hook) { FORGET_HOOKS.push_back([] { for (auto& kv : w8made) { CK(cudaFreeAsync(kv.second.w1, STREAM)); CK(cudaFreeAsync(kv.second.w2, STREAM)); if (kv.second.w1p) CK(cudaFreeAsync(kv.second.w1p, STREAM)); } w8made.clear(); }); w8hook = true; }
+  if (!w8hook) { FORGET_HOOKS.push_back([] { for (auto& kv : w8made) { CK(cudaFreeAsync(kv.second.w1, STREAM)); CK(cudaFreeAsync(kv.second.w2, STREAM)); if (kv.second.w1p) CK(cudaFreeAsync(kv.second.w1p, STREAM)); } w8made.clear(); if (w8Mx) { CK(cudaFree(w8Mx)); w8Mx = nullptr; } }); w8hook = true; }
   W8 w8;
   if (e8 || e8Relu) {
     W8& m = w8made[ft.W1];
@@ -7519,11 +7541,12 @@ LF_ONCE_T bool runGateTrans(const half* gathered, const half* Wout, const float*
       const int n1 = e8Relu ? tr90::I : 2 * tr90::I, NH = tr90::I / tr90::BH;
       const half* k1 = ptc::kMajor(ft.W1, C, n1); const half* k2 = ptc::kMajor(ft.W2, tr90::I, C);
       auto scaleOf = [&](const half* w, size_t cnt) {
-        static LF_TLS int* mx = nullptr; if (!mx) CK(keptMalloc(&mx, 4));
-        CK(cudaMemsetAsync(mx, 0, 4, STREAM));
-        absMaxBitsK<<<(unsigned)((cnt + 255) / 256), 256, 0, STREAM>>>(w, cnt, mx);
-        int bits = 0; CK(cudaMemcpyAsync(&bits, mx, 4, cudaMemcpyDeviceToHost, STREAM)); CK(cudaStreamSynchronize(STREAM));
-        float v; memcpy(&v, &bits, 4);
+        if (!w8Mx) CK(keptMalloc(&w8Mx, sizeof(unsigned)));
+        CK(cudaMemsetAsync(w8Mx, 0, sizeof(unsigned), STREAM));
+        absMaxBitsK<<<(unsigned)((cnt + 255) / 256), 256, 0, STREAM>>>(w, cnt, w8Mx);
+        unsigned bits = 0u; CK(cudaMemcpyAsync(&bits, w8Mx, sizeof(unsigned), cudaMemcpyDeviceToHost, STREAM)); CK(cudaStreamSynchronize(STREAM));
+        if ((bits & 0x7F800000u) == 0x7F800000u) return std::nanf("");
+        float v = 0.f; memcpy(&v, &bits, 4);
         return v > 0.f ? exp2f(floorf(log2f(448.f / v))) : 1.f;
       };
       m.s1 = scaleOf(k1, (size_t)n1 * C); m.s2 = scaleOf(k2, (size_t)C * tr90::I);
