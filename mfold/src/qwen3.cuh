@@ -60,6 +60,16 @@
 #include "ffn90.cuh"
 #endif
 
+#ifndef LF_MFOLD_ATTN_TF32_90
+#define LF_MFOLD_ATTN_TF32_90 0
+#endif
+#if LF_MFOLD_ATTN_TF32_90 != 0 && LF_MFOLD_ATTN_TF32_90 != 1
+#error "LF_MFOLD_ATTN_TF32_90 must be 0 or 1"
+#endif
+#if LF_MFOLD_ATTN_TF32_90
+#include "attn_tf32_90.cuh"
+#endif
+
 namespace mfold {
 
 struct Config {
@@ -1411,6 +1421,10 @@ inline void forward(const Config& c, const int* ids, int rows, float* K, float* 
       rows -= skip;
     }
     if (D == 64 && c.heads == 4 * c.kvHeads) {
+#if LF_MFOLD_ATTN_TF32_90
+      if (!attn90::tryAttn(qkv, Kl, Vl, ctx, limit, own, rows, c.heads, c.kvHeads, D, qkvCols,
+                           c.kvHeads * D, scale)) {
+#endif
 #if LF_MFOLD_GQA_16R || LF_MFOLD_GQA_8R
       const size_t rowHeads = (size_t)rows * c.kvHeads;
       const bool aligned16 = ((qkvCols | (c.kvHeads * D)) & 3) == 0 &&
@@ -1448,6 +1462,9 @@ inline void forward(const Config& c, const int* ids, int rows, float* K, float* 
         attnGqa4K<<<dim3(rows, c.kvHeads), dim3(64, 4), 0, STREAM>>>(qkv, Kl, Vl, ctx, limit, own, c.heads,
                                                                      qkvCols, c.kvHeads * D, scale);
       }
+#if LF_MFOLD_ATTN_TF32_90
+      }
+#endif
     } else {
       dim3 ga(rows, c.heads);
       constexpr int TILE = 64;
