@@ -323,15 +323,30 @@ static int foldMain(int argc, char** argv) {
       if (!argv[i][6]) { fprintf(stderr, "--out requires a path\n"); return 1; }
       out = argv[i] + 6;
     }
-    else if (!strncmp(argv[i], "--weights=", 10)) bundleDir = argv[i] + 10;    // af3-any-model's checkpoint, read as it is,
-    else if (!strncmp(argv[i], "--family=", 9)) family = argv[i] + 9;          // whose bundle it is: its weight walk and dialect
-    else if (!strncmp(argv[i], "--esm-weights=", 14)) esmBundle = argv[i] + 14; // chai-1's ESM2 3B (af3-any-model's lm/esm2.bin.zst)
+    else if (!strncmp(argv[i], "--weights=", 10)) {                            // af3-any-model's checkpoint, read as it is,
+      if (!argv[i][10]) { fprintf(stderr, "--weights requires a directory\n"); return 1; }   // (blank is not the flag left out)
+      bundleDir = argv[i] + 10;
+    }
+    else if (!strncmp(argv[i], "--family=", 9)) {                             // whose bundle it is: its weight walk and dialect
+      if (!argv[i][9]) { fprintf(stderr, "--family requires a family\n"); return 1; }   // (blank is not the flag left out)
+      family = argv[i] + 9;
+    }
+    else if (!strncmp(argv[i], "--esm-weights=", 14)) {                        // chai-1's ESM2 3B (af3-any-model's lm/esm2.bin.zst)
+      if (!argv[i][14]) { fprintf(stderr, "--esm-weights requires a directory\n"); return 1; }   // (blank is not the flag left out)
+      esmBundle = argv[i] + 14;
+    }
     else if (!strncmp(argv[i], "--score-pdb=", 12)) return scorePdbMain(argv[i] + 12);
     else if (!strcmp(argv[i], "--wait-input")) waitInput = true;
     else if (!strcmp(argv[i], "--wait-input=0")) { waitInput = true; waitForever = true; }   // (standalone: its own featuriser)
-    else if (!strncmp(argv[i], "--serve=", 8)) serveDir = argv[i] + 8;
+    else if (!strncmp(argv[i], "--serve=", 8)) {
+      if (!argv[i][8]) { fprintf(stderr, "--serve requires a directory\n"); return 1; }   // (blank is not the flag left out)
+      serveDir = argv[i] + 8;
+    }
     else if (!strcmp(argv[i], "--fast-affinity")) fastAffinity = true;
-    else if (!strncmp(argv[i], "--affinity=", 11)) affinityChain = argv[i] + 11;
+    else if (!strncmp(argv[i], "--affinity=", 11)) {
+      if (!argv[i][11]) { fprintf(stderr, "--affinity requires a chain\n"); return 1; }   // (blank is not the flag left out)
+      affinityChain = argv[i] + 11;
+    }
     else if (!strcmp(argv[i], "--detach-output")) {}                              // (read below)
 #if LF_PHYS_GUIDE
     // boltz2's and protenix2's physical guidance, Boltz's physical_guidance_update. The featuriser
@@ -5061,7 +5076,10 @@ static int foldMain(int argc, char** argv) {
         else if (f == "--save-interchain-distogram") saveInterchainDistogram = true;
         else if (f == "--chai-second-order") CHAI_SECOND_ORDER = true;
         else if (f == "--fast-affinity") fastAffinity = true;
-        else if (!f.compare(0, 11, "--affinity=")) affinityChain = f.substr(11);
+        else if (!f.compare(0, 11, "--affinity=")) {
+          if (f.size() == 11) { fprintf(stderr, "--affinity requires a chain\n"); return 1; }   // (blank is not the flag left out)
+          affinityChain = f.substr(11);
+        }
         else if (f == "--fold") {}
         else if (int p = jobPrecisionFlag(f, !fast)) { if (p < 0) return 1; }   // (--f32 as the server's; common.cuh)
         else {
