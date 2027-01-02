@@ -394,7 +394,7 @@ __global__ void biasRopeK(float* __restrict__ qkv, const float* __restrict__ bia
 #else
 ;
 #endif
-#if LF_ESM2_FLASH && PLM_ESM2_OPT && defined(LF_AF3_MAIN_TU)
+#if LF_ESM2_FLASH && PLM_ESM2_OPT && (defined(LF_AF3_MAIN_TU) || defined(LF_PLM_MAIN_TU))
 #if LF_ESM2_FLASH == 2
 // Same pairs and float expressions as biasRopeK, with the half conversion
 // at the store. No subsequent consumer needs the float QKV on this path.
@@ -952,7 +952,7 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
   // Masked copies can share one projection GEMM. Ordinary FASTA records keep
   // their single-chain GEMM dimensions for byte parity with --sequence.
   const int groups = oneMask ? 1 : chains;
-#if LF_ESM2_FLASH && PLM_ESM2_OPT && defined(LF_AF3_MAIN_TU)
+#if LF_ESM2_FLASH && PLM_ESM2_OPT && (defined(LF_AF3_MAIN_TU) || defined(LF_PLM_MAIN_TU))
   // Start beyond runSoftmax's warp path. h is idle until FC1 and must
   // hold one [N, 4C] half pack. biasRopeK uses a signed index per pair.
   const bool useFlash = N > 544 && state < 0 && !earlier && !proc().f32 && lfmath::allowApprox() &&
@@ -1140,7 +1140,7 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
       }
 #endif
 #line 796
-#if LF_ESM2_FLASH && PLM_ESM2_OPT && defined(LF_AF3_MAIN_TU)
+#if LF_ESM2_FLASH && PLM_ESM2_OPT && (defined(LF_AF3_MAIN_TU) || defined(LF_PLM_MAIN_TU))
       if (useFlash) {
         half* packed = reinterpret_cast<half*>(h);
 #if LF_ESM2_FP8_ENABLED

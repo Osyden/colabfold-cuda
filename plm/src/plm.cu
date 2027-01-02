@@ -1,6 +1,9 @@
 #ifndef LF_KSHARD
 #define LF_KSHARD 0           // (af3/src/kshard.h: the heavy kernels compile in kshardN_tu.cu)
 #endif
+#ifndef LF_PLM_MAIN_TU
+#define LF_PLM_MAIN_TU 1
+#endif
 // Standalone protein language models (ESM-C, ESM2, ESM3 Small Open), masked predictions and ESM-C SAEs.
 #include "../../af3/src/kshard.h"
 // PLM (ESM-C, ESM2, ESM3) uses D=64 only (no D=48 token attention) and flashGrid2RRun/flashGridHalfRun on Hopper (no flash90 grid).
