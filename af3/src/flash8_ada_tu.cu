@@ -58,7 +58,7 @@ __device__ __forceinline__ void mma8f_lsum(float& d0, float& d2, const uint32_t*
 #endif
 __device__ __forceinline__ uint32_t ex2h2(uint32_t u) { uint32_t r; asm("ex2.approx.f16x2 %0, %1;" : "=r"(r) : "r"(u)); return r; }
 __device__ __forceinline__ uint32_t e4m3x2(uint32_t h2) { uint16_t r; asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(r) : "r"(h2)); return r; }
-#if F8H_SM12_DEV || (F8_ADA_DEV && LF_FLASH8H_ADA_OPT >= 1)
+#if F8H_SM12_DEV || (F8_ADA_DEV && (LF_FLASH8H_ADA_OPT >= 1 || LF_FLASH8_ADA_BFW_H16_80))
 __device__ __forceinline__ void cp16Full(uint32_t dst, const void* src) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(dst), "l"(src) : "memory");
 }
@@ -348,7 +348,7 @@ flash8BfwFp32K(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, co
 //    100% 0-ULP bit-exact to stock flash8hSm12K<2, 2, 4, 2, Q8, NOGATE>.
 // ============================================================================
 #if F8_ADA_DEV
-template <bool Q8, bool NOGATE>
+template <bool Q8, bool NOGATE, bool OPT = (LF_FLASH8H_ADA_OPT != 0)>
 __device__ __forceinline__ void
 flash8hBfwBody(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, const uint8_t* __restrict__ Vt8,
                const half* __restrict__ bias, int biasStride, half* __restrict__ out,
@@ -404,8 +404,8 @@ flash8hBfwBody(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, co
     cp16A(S + vd0 + (uint32_t)(4 * 2048), vRow1 + vOffB, true);
     cpCommit();
   };
-  load(0, su(f8hSm));
-#else
+#endif
+#if LF_FLASH8H_ADA_OPT >= 1 || LF_FLASH8_ADA_BFW_H16_80
   auto loadFull = [&](int j0, uint32_t S) {
     const int br0 = tid >> 3, bc = (tid & 7) * 8;
     const uint32_t bd0 = (uint32_t)(br0 * 128 + (((tid & 7) ^ (br0 & 7)) << 4));
@@ -448,8 +448,22 @@ flash8hBfwBody(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, co
     cp16Full(S + vd0 + (uint32_t)(4 * 2048), vRow1 + vOffB);
     cpCommit();
   };
-  if (BK <= n) loadFull(0, su(f8hSm)); else loadLast(0, su(f8hSm));
 #endif
+  if constexpr (!OPT) {
+#if LF_FLASH8H_ADA_OPT == 0
+    load(0, su(f8hSm));
+#endif
+#if LF_FLASH8H_ADA_OPT >= 1 || LF_FLASH8_ADA_BFW_H16_80
+    (void)loadFull; (void)loadLast;
+#endif
+  } else {
+#if LF_FLASH8H_ADA_OPT == 0
+    (void)load;
+#endif
+#if LF_FLASH8H_ADA_OPT >= 1 || LF_FLASH8_ADA_BFW_H16_80
+    if (BK <= n) loadFull(0, su(f8hSm)); else loadLast(0, su(f8hSm));
+#endif
+  }
 
   uint32_t qa[MT][4], o[MT][4][2], lh[MT];
   __half2 mx[MT];
@@ -474,6 +488,7 @@ flash8hBfwBody(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, co
     }
   }
 
+  if constexpr (!OPT) {
 #if LF_FLASH8H_ADA_OPT == 0
   for (int j0 = 0; j0 < n; j0 += BK) {
     const bool last = (j0 + BK >= n);
@@ -582,7 +597,9 @@ flash8hBfwBody(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, co
       asm volatile("" : "+r"(lh[m]), "+r"(o[m][0][0]), "+r"(o[m][3][1]) :: "memory");
     }
   }
-#else
+#endif
+  } else {
+#if LF_FLASH8H_ADA_OPT >= 1 || LF_FLASH8_ADA_BFW_H16_80
   auto doMaxRescale = [&](int m, int j0, uint32_t (&s)[NT][2]) {
     uint32_t a = s[0][0], b2 = s[0][1];
 #pragma unroll
@@ -737,6 +754,7 @@ flash8hBfwBody(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, co
     runTile(j0, std::true_type{});
   }
 #endif
+  }
 
   __syncthreads();
   uint32_t tidE;
@@ -1178,6 +1196,58 @@ flash8hBfwK(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, const
 #endif
 }
 
+#if LF_FLASH8_ADA_BFW_H16_80 && !LF_FLASH8H_ADA_OPT
+template <bool NOGATE>
+__global__ void __launch_bounds__(512, 1)
+flash8hBfwOptK(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, const uint8_t* __restrict__ Vt8,
+               const half* __restrict__ bias, int biasStride, half* __restrict__ out,
+               int n, int NK, int heads, size_t rows, int sw, unsigned* __restrict__ pvOvf
+#if LF_GRID_QG_PACK
+               , bool qgPack = false
+#endif
+#if LF_VSMOOTH_SM89
+               , const float* __restrict__ vCorr = nullptr
+#endif
+               ) {
+#if F8_ADA_DEV
+  flash8hBfwBody<true, NOGATE, true>(qkvg, K8, Vt8, bias, biasStride, out, n, NK, heads, rows, 0.f, sw, pvOvf
+#if LF_GRID_QG_PACK
+      , qgPack
+#endif
+#if LF_VSMOOTH_SM89
+      , vCorr
+#endif
+      );
+#else
+  (void)qkvg; (void)K8; (void)Vt8; (void)bias; (void)biasStride; (void)out;
+  (void)n; (void)NK; (void)heads; (void)rows; (void)sw; (void)pvOvf;
+#if LF_GRID_QG_PACK
+  (void)qgPack;
+#endif
+#if LF_VSMOOTH_SM89
+  (void)vCorr;
+#endif
+#endif
+}
+
+bool readyH16Opt() {
+#if (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__) >= 1208
+  const auto one = [](auto k) {
+    cudaFuncAttributes a{};
+    if (cudaFuncGetAttributes(&a, k) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+    if (a.binaryVersion == 89 && a.ptxVersion >= 89 && a.numRegs > 4 &&
+        cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_H16) == cudaSuccess)
+      return true;
+    (void)cudaGetLastError();
+    return false;
+  };
+  return one(flash8hBfwOptK<false>) && one(flash8hBfwOptK<true>);
+#else
+  return false;
+#endif
+}
+#endif
+
 bool readyFp32() {
 #if (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__) >= 1208
   const auto one = [](auto k) {
@@ -1310,6 +1380,43 @@ void launchH16(bool nogate,
       );
 #endif
 }
+#if LF_FLASH8_ADA_BFW_H16_80 && !LF_FLASH8H_ADA_OPT
+void launchH16Opt(bool nogate,
+                  const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int biasStride,
+                  half* out, int n, int NK, int heads, size_t rows, int sw, unsigned* pvOvf, cudaStream_t stream
+#if LF_GRID_QG_PACK
+                  , bool qgPack
+#endif
+#if LF_VSMOOTH_SM89
+                  , const float* vCorr
+#endif
+                  ) {
+  dim3 grid((unsigned)((n + BQ - 1) / BQ), (unsigned)(((rows + RR_H16 - 1) / RR_H16) * (size_t)heads));
+#if LF_GRID_QG_PACK
+  if (nogate) flash8hBfwOptK<true> <<<grid, 512, SMEM_H16, stream>>>(qkvg, K8, Vt8, bias, biasStride, out, n, NK, heads, rows, sw, pvOvf, qgPack
+#if LF_VSMOOTH_SM89
+      , vCorr
+#endif
+      );
+  else        flash8hBfwOptK<false><<<grid, 512, SMEM_H16, stream>>>(qkvg, K8, Vt8, bias, biasStride, out, n, NK, heads, rows, sw, pvOvf, qgPack
+#if LF_VSMOOTH_SM89
+      , vCorr
+#endif
+      );
+#else
+  if (nogate) flash8hBfwOptK<true> <<<grid, 512, SMEM_H16, stream>>>(qkvg, K8, Vt8, bias, biasStride, out, n, NK, heads, rows, sw, pvOvf
+#if LF_VSMOOTH_SM89
+      , vCorr
+#endif
+      );
+  else        flash8hBfwOptK<false><<<grid, 512, SMEM_H16, stream>>>(qkvg, K8, Vt8, bias, biasStride, out, n, NK, heads, rows, sw, pvOvf
+#if LF_VSMOOTH_SM89
+      , vCorr
+#endif
+      );
+#endif
+}
+#endif
 #endif
 
 #if LF_FLASH8H_BFW_SM12
