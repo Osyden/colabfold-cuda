@@ -242,7 +242,8 @@ inline std::vector<std::string> renderParts(const float* values, int n, int part
   parts = std::max(1, std::min(parts, std::max(n, 1)));
   std::vector<std::string> piece(parts);
   forRanges(n, parts, [&](int k, int i0, int i1) {
-    piece[k].reserve((size_t)(i1 - i0) * n * 7 + 16);
+    // Row brackets replace the final ", ". Allow four bytes per row separator and two outer brackets.
+    piece[k].reserve((size_t)(i1 - i0) * ((size_t)n * 7 + 4) + 2);
     if (k == 0) piece[k] += '[';
     appendRows(piece[k], values, n, i0, i1);
     if (k == parts - 1) piece[k] += ']';
