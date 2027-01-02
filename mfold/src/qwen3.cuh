@@ -1462,7 +1462,8 @@ inline void forward(const Config& c, const int* ids, int rows, float* K, float* 
     gemm(ctx, blockW(l, "attnOut"), proj, rows, c.heads * D, C);
 #endif
 #if LF_MFOLD_FFN90
-    if (FAST && !GEMM16 && (C & 3) == 0 &&
+    // The vector sum changes rounding. Keep it with the prepared Hopper weights.
+    if (FAST && !GEMM16 && ffn90::st().prepared && (C & 3) == 0 &&
         (((uintptr_t)x | (uintptr_t)proj | (uintptr_t)xn | (uintptr_t)blockW(l, "ffnNorm")) & 15u) == 0)
       ffn90::addRmsNormVec4K<<<rows, 256, 0, STREAM>>>(x, proj, xn, blockW(l, "ffnNorm"), C, c.rmsEps);
     else
@@ -1495,7 +1496,7 @@ inline void forward(const Config& c, const int* ids, int rows, float* K, float* 
 #if LF_MFOLD_FFN90
     if (l + 1 < c.layers || logits) {
       const float* norm = l + 1 < c.layers ? blockW(l + 1, "attnNorm") : Wt(c, "finalNorm");
-      if (FAST && !GEMM16 && (C & 3) == 0 &&
+      if (FAST && !GEMM16 && ffn90::st().prepared && (C & 3) == 0 &&
           (((uintptr_t)x | (uintptr_t)proj | (uintptr_t)xn | (uintptr_t)norm) & 15u) == 0)
         ffn90::addRmsNormVec4K<<<rows, 256, 0, STREAM>>>(x, proj, xn, norm, C, c.rmsEps);
       else
