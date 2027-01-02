@@ -183,7 +183,144 @@ static void testSwigluAndTn90(int rows, int K, int I) {
   cudaFree(dRef); cudaFree(dGot1); cudaFree(dGot2);
 }
 
-int main() {
+static void testHostOnlyForcedFallbacks(const char* weightsDir) {
+  // Real host-only preparation: registerHostOnly -> M.load -> M.upload(0) -> prepareWeights!
+  // Confirms qkv, attnOut, and mlpUp are DROPPED from M.slab, then forces BOTH a cublasLt
+  // no-plan failure AND a refused TMA launch and verifies every call succeeds without
+  // touching M.dev on any dropped weight and matches the FP32 reference tightly.
+  M.hostOnly.clear();
+  int reg = mfold::ffn90::registerHostOnly(weightsDir);
+  if (reg != 3) {
+    fprintf(stderr, "FAIL registerHostOnly expected 3 keys, got %d\n", reg);
+    std::exit(1);
+  }
+  M.load(weightsDir);
+  M.upload(0);
+  const int L = 1, C = 64, H_ = 4, KV = 1, D = 64, I = 128;
+  const int qkvCols = (H_ + 2 * KV) * D;
+  const int attnIn = H_ * D;
+  mfold::ffn90::prepareWeights(L, C, H_, KV, D, I);
+  if (!mfold::ffn90::st().prepared) {
+    fprintf(stderr, "FAIL prepareWeights did not mark state prepared\n");
+    std::exit(1);
+  }
+  for (const char* leaf : {"qkv", "attnOut", "mlpUp"}) {
+    std::string k = std::string("f/mfold/blocks/0/") + leaf;
+    const Entry& e = M.at(k);
+    if (!M.hostOnly.count(k) || e.devOffset != Model::DROPPED) {
+      fprintf(stderr, "FAIL expected %s to be hostOnly DROPPED in M.slab\n", k.c_str());
+      std::exit(1);
+    }
+  }
+  if (M.at("f/mfold/blocks/0/attnNorm").devOffset == Model::DROPPED) {
+    fprintf(stderr, "FAIL expected attnNorm to remain resident in M.slab\n");
+    std::exit(1);
+  }
+
+  // Load original weights directly from disk file (model.bin) to compute exact reference on GPU
+  auto loadHostTensor = [&](const std::string& k) {
+    const Entry& e = M.at(k);
+    std::vector<float> out(e.length);
+    std::ifstream bf(std::string(weightsDir) + "/model.bin", std::ios::binary);
+    bf.seekg((std::streamoff)(e.offset * sizeof(float)));
+    bf.read(reinterpret_cast<char*>(out.data()), (std::streamsize)(e.length * sizeof(float)));
+    return out;
+  };
+  auto hQkvW = loadHostTensor("f/mfold/blocks/0/qkv");
+  auto hOutW = loadHostTensor("f/mfold/blocks/0/attnOut");
+  auto hMlpW = loadHostTensor("f/mfold/blocks/0/mlpUp");
+
+  const int rows = 73;  // non-multiple of 32 and 128
+  std::mt19937 rng(999);
+  std::normal_distribution<float> dist(0.f, 0.1f);
+  std::vector<float> hX((size_t)rows * C), hCtx((size_t)rows * attnIn);
+  for (auto& v : hX) v = dist(rng);
+  for (auto& v : hCtx) v = dist(rng);
+
+  float *dX, *dCtx, *dQkvW, *dOutW, *dMlpW;
+  float *dQkvRef, *dQkvGot, *dOutRef, *dOutGot, *dMlpTmp, *dGateRef, *dGateGot;
+  CK(cudaMalloc(&dX, hX.size() * 4));
+  CK(cudaMalloc(&dCtx, hCtx.size() * 4));
+  CK(cudaMalloc(&dQkvW, hQkvW.size() * 4));
+  CK(cudaMalloc(&dOutW, hOutW.size() * 4));
+  CK(cudaMalloc(&dMlpW, hMlpW.size() * 4));
+  CK(cudaMalloc(&dQkvRef, (size_t)rows * qkvCols * 4));
+  CK(cudaMalloc(&dQkvGot, (size_t)rows * qkvCols * 4));
+  CK(cudaMalloc(&dOutRef, (size_t)rows * C * 4));
+  CK(cudaMalloc(&dOutGot, (size_t)rows * C * 4));
+  CK(cudaMalloc(&dMlpTmp, (size_t)rows * 2 * I * 4));
+  CK(cudaMalloc(&dGateRef, (size_t)rows * I * 4));
+  CK(cudaMalloc(&dGateGot, (size_t)rows * I * 4));
+  CK(cudaMemcpy(dX, hX.data(), hX.size() * 4, cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(dCtx, hCtx.data(), hCtx.size() * 4, cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(dQkvW, hQkvW.data(), hQkvW.size() * 4, cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(dOutW, hOutW.data(), hOutW.size() * 4, cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(dMlpW, hMlpW.data(), hMlpW.size() * 4, cudaMemcpyHostToDevice));
+
+  // References
+  gemm(dX, dQkvW, dQkvRef, rows, C, qkvCols);
+  gemm(dCtx, dOutW, dOutRef, rows, attnIn, C);
+  gemm(dX, dMlpW, dMlpTmp, rows, C, 2 * I);
+  swigluK<float><<<blocks((size_t)rows * I), 256, 0, STREAM>>>(dMlpTmp, dGateRef, rows, I);
+
+  auto checkClose = [&](const char* tag, const float* dR, const float* dG, size_t n) {
+    std::vector<float> r(n), g(n);
+    CK(cudaMemcpy(r.data(), dR, n * 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(g.data(), dG, n * 4, cudaMemcpyDeviceToHost));
+    double s2 = 0, r2 = 0;
+    for (size_t i = 0; i < n; ++i) {
+      if (std::isnan(g[i]) || std::isinf(g[i])) { fprintf(stderr, "FAIL %s NaN\n", tag); std::exit(1); }
+      double d = (double)r[i] - (double)g[i]; s2 += d * d; r2 += (double)r[i] * r[i];
+    }
+    double rel = sqrt(s2 / std::max(r2, 1e-30));
+    if (rel > 3e-3) { fprintf(stderr, "FAIL %s relL2=%.3e\n", tag, rel); std::exit(1); }
+  };
+
+  // 1) Normal prepared path
+  CK(cudaMemset(dQkvGot, 0xa5, (size_t)rows * qkvCols * 4));
+  CK(cudaMemset(dOutGot, 0xa5, (size_t)rows * C * 4));
+  CK(cudaMemset(dGateGot, 0xa5, (size_t)rows * I * 4));
+  if (!mfold::ffn90::tryGemmTn90Layer(0, 0, dX, dQkvGot, rows, C, qkvCols) ||
+      !mfold::ffn90::tryGemmTn90Layer(0, 1, dCtx, dOutGot, rows, attnIn, C) ||
+      !mfold::ffn90::tryMlpUpSwigluLayer(0, dX, dGateGot, rows, C, I)) {
+    fprintf(stderr, "FAIL normal hostOnly layer path returned false\n");
+    std::exit(1);
+  }
+  CK(cudaStreamSynchronize(STREAM));
+  checkClose("hostOnly_qkv_lt", dQkvRef, dQkvGot, (size_t)rows * qkvCols);
+  checkClose("hostOnly_out_lt", dOutRef, dOutGot, (size_t)rows * C);
+  checkClose("hostOnly_mlp_tma", dGateRef, dGateGot, (size_t)rows * I);
+
+  // 2) Forced no-plan cublasLt fallback + forced refused TMA launch!
+  mfold::ffn90::st().forceNoLtPlan = true;
+  mfold::ffn90::st().forceRefuseTma = true;
+  CK(cudaMemset(dQkvGot, 0xa5, (size_t)rows * qkvCols * 4));
+  CK(cudaMemset(dOutGot, 0xa5, (size_t)rows * C * 4));
+  CK(cudaMemset(dGateGot, 0xa5, (size_t)rows * I * 4));
+  if (!mfold::ffn90::tryGemmTn90Layer(0, 0, dX, dQkvGot, rows, C, qkvCols) ||
+      !mfold::ffn90::tryGemmTn90Layer(0, 1, dCtx, dOutGot, rows, attnIn, C) ||
+      !mfold::ffn90::tryMlpUpSwigluLayer(0, dX, dGateGot, rows, C, I)) {
+    fprintf(stderr, "FAIL forced fallback hostOnly layer path returned false (would exit on DROPPED!)\n");
+    std::exit(1);
+  }
+  CK(cudaStreamSynchronize(STREAM));
+  checkClose("forced_noplan_qkv", dQkvRef, dQkvGot, (size_t)rows * qkvCols);
+  checkClose("forced_noplan_out", dOutRef, dOutGot, (size_t)rows * C);
+  checkClose("forced_refuse_tma_mlp", dGateRef, dGateGot, (size_t)rows * I);
+
+  mfold::ffn90::st().forceNoLtPlan = false;
+  mfold::ffn90::st().forceRefuseTma = false;
+  for (auto& fn : FORGET_HOOKS) fn();
+  if (mfold::ffn90::st().prepared || mfold::ffn90::st().arena != nullptr || !mfold::ffn90::st().ltPlans.empty()) {
+    fprintf(stderr, "FAIL FORGET_HOOKS after hostOnly prepareWeights\n");
+    std::exit(1);
+  }
+  cudaFree(dX); cudaFree(dCtx); cudaFree(dQkvW); cudaFree(dOutW); cudaFree(dMlpW);
+  cudaFree(dQkvRef); cudaFree(dQkvGot); cudaFree(dOutRef); cudaFree(dOutGot);
+  cudaFree(dMlpTmp); cudaFree(dGateRef); cudaFree(dGateGot);
+}
+
+int main(int argc, char** argv) {
   FAST = true;
   GEMM16 = false;
   CB(cublasCreate(&H));
@@ -197,7 +334,7 @@ int main() {
   for (int C : {64, 512, 2048, 4096})
     for (int rows : {1, 17, 212}) { testAddRmsVec4(rows, C); ++rmsCases; }
 
-  int swigluCases = 0;
+  int swigluCases = 0, hostOnlyTested = 0;
   if (mfold::ffn90::sm90aAvailable()) {
     for (int rows : {1, 7, 127, 128, 129, 255, 257}) {
       testSwigluAndTn90(rows, 32, 128); ++swigluCases;
@@ -205,12 +342,47 @@ int main() {
     }
     testSwigluAndTn90(212, 2048, 8192); ++swigluCases;
     testSwigluAndTn90(608, 2048, 8192); ++swigluCases;
+    if (argc > 1) {
+      testHostOnlyForcedFallbacks(argv[1]);
+      hostOnlyTested = 1;
+    }
   }
-  printf("PASS: chunkPack=2 addRmsVec4=%d swiglu+tn90+forget=%d (sm90a=%d)\n",
-         rmsCases, swigluCases, (int)mfold::ffn90::sm90aAvailable());
+  printf("PASS: chunkPack=2 addRmsVec4=%d swiglu+tn90+forget=%d hostOnlyForcedFallback=%d (sm90a=%d)\n",
+         rmsCases, swigluCases, hostOnlyTested, (int)mfold::ffn90::sm90aAvailable());
   return 0;
 }
 """
+
+
+def write_tiny_weights(wdir: Path):
+    import random, struct
+    wdir.mkdir(parents=True, exist_ok=True)
+    rng = random.Random(42)
+    C, H, KV, D, I = 64, 4, 1, 64, 128
+    qkv_cols = (H + 2 * KV) * D
+    attn_in = H * D
+    tensors = [
+        ("f/mfold/blocks/0/qkv", C * qkv_cols),
+        ("f/mfold/blocks/0/attnOut", attn_in * C),
+        ("f/mfold/blocks/0/mlpUp", C * 2 * I),
+        ("f/mfold/blocks/0/attnNorm", C),
+    ]
+    idx_lines = [
+        "m meta/layers 1",
+        f"m meta/hidden {C}",
+        f"m meta/heads {H}",
+        f"m meta/kvHeads {KV}",
+        f"m meta/headDim {D}",
+        f"m meta/inter {I}",
+    ]
+    off = 0
+    with open(wdir / "model.bin", "wb") as bf:
+        for name, n in tensors:
+            vals = [rng.gauss(0.0, 0.05) for _ in range(n)]
+            bf.write(struct.pack(f"<{n}f", *vals))
+            idx_lines.append(f"t {name} {off} {n}")
+            off += n
+    (wdir / "model.idx").write_text("\n".join(idx_lines) + "\n", encoding="utf-8")
 
 
 def main():
@@ -222,13 +394,15 @@ def main():
     arch_flag = (f"-gencode=arch=compute_{args.arch[3:]},code={args.arch}"
                  if args.arch.endswith("a") else f"-arch={args.arch}")
     with tempfile.TemporaryDirectory() as tmp:
+        wdir = Path(tmp, "weights")
+        write_tiny_weights(wdir)
         src = Path(tmp, "test_ffn90_exact.cu")
         exe = Path(tmp, "test_ffn90_exact")
         src.write_text(HARNESS, encoding="utf-8")
         cmd = [nvcc, "-O3", "-std=c++17", arch_flag, "-DLF_MFOLD_FFN90=1",
                f"-I{root}", str(src), "-lcublas", "-lcublasLt", "-o", str(exe)]
         subprocess.run(cmd, check=True)
-        subprocess.run([str(exe)], check=True)
+        subprocess.run([str(exe), str(wdir)], check=True)
 
 
 if __name__ == "__main__":

@@ -132,6 +132,19 @@ __global__ void transpose2DChunkK(const float* __restrict__ src, float* __restri
   if (tk < kRows && tc < N) Wt[(size_t)tc * (size_t)K + (size_t)(k0 + tk)] = tile[threadIdx.x][threadIdx.y];
 }
 
+// Fallback SwiGLU for BN_OUT=128 grouped K-major mlpUp output (gate 0..127, up 128..255 per 256-col block).
+// Used only when hostOnly packed mlpUp is active and TMA launch is refused/unavailable.
+__global__ void swigluGrouped128K(const float* __restrict__ mlp, float* __restrict__ gate, size_t rows, int I) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= rows * (size_t)I) return;
+  size_t r = t / (size_t)I;
+  int c = (int)(t - r * (size_t)I);
+  int bn = c >> 7, rem = c & 127;
+  const float* row = mlp + r * (size_t)(2 * I) + (size_t)(bn << 8);
+  float a = row[rem];
+  gate[t] = (a / (1.f + expf(-a))) * row[128 + rem];
+}
+
 // Runtime probe proving the active cubin was compiled with __CUDA_ARCH_FEAT_SM90_ALL (sm_90a).
 __global__ void sm90aProbeK(int* out) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -445,6 +458,7 @@ struct LayerPacked {
   const float* attnOutT = nullptr;  // [K, heads*D]
   const float* mlpUp = nullptr;     // [2*I, K] grouped by 128
   CUtensorMap mlpUpMap{};
+  bool hasMlpUpMap = false;
   int K = 0, I = 0, qkvCols = 0, attnIn = 0;
 };
 
@@ -478,6 +492,8 @@ struct State {
   int sms = 0;
   bool hookAdded = false;
   bool prepared = false;
+  bool forceNoLtPlan = false;   // test hook for forced cublasLt no-plan fallback
+  bool forceRefuseTma = false;  // test hook for forced TMA-refusal fallback
   void* arena = nullptr;
   size_t arenaBytes = 0;
   std::vector<LayerPacked> layers;
@@ -725,10 +741,7 @@ inline void prepareWeights(int layers, int hidden, int heads, int kvHeads, int h
     else {
       s.layers[l].mlpUp = dst;
       s.layers[l].I = inter;
-      if (!encodeMap2F32(s.layers[l].mlpUpMap, dst, (uint64_t)sl.K, (uint64_t)(2 * inter), 32u, 256u)) {
-        fprintf(stderr, "mfold ffn90: cuTensorMapEncodeTiled failed for layer %d\n", l);
-        lfExit(1);
-      }
+      s.layers[l].hasMlpUpMap = encodeMap2F32(s.layers[l].mlpUpMap, dst, (uint64_t)sl.K, (uint64_t)(2 * inter), 32u, 256u);
     }
   }
   CK(cudaStreamSynchronize(STREAM));
@@ -738,6 +751,7 @@ inline void prepareWeights(int layers, int hidden, int heads, int kvHeads, int h
 
 // Launch swigluTma90K given a pre-encoded mB tensor map.
 inline bool launchSwigluTma(const float* xn, const CUtensorMap& mB, float* gate, int rows, int K, int I) {
+  if (st().forceRefuseTma) return false;
   if (rows <= 0 || K < 32 || (K & 31) != 0 || I < 128 || (I & 127) != 0) return false;
   if ((((uintptr_t)xn | (uintptr_t)gate) & 15u) != 0) return false;
   CUtensorMap mA{};
@@ -748,13 +762,32 @@ inline bool launchSwigluTma(const float* xn, const CUtensorMap& mB, float* gate,
   return true;
 }
 
+// Direct cublasSgemm TN fallback on an already-transposed GPU weight Wt[N, K].
+inline void gemmTnSgemm(const float* X, const float* Wt, float* Y, int rows, int K, int N) {
+  const float one = 1.f, zero = 0.f;
+  if (GEMM16) {
+    CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, N, rows, K, &one, Wt, CUDA_R_32F, K, X, CUDA_R_32F, K,
+                    &zero, Y, CUDA_R_32F, N, CUBLAS_COMPUTE_32F_FAST_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    return;
+  }
+  CB(cublasSgemm(H, CUBLAS_OP_T, CUBLAS_OP_N, N, rows, K, &one, Wt, K, X, K, &zero, Y, N));
+}
+
 // Prepared hostOnly layer path (zero extra weight VRAM!).
+// Never returns false once s.prepared owns this layer (M.hostOnly dropped mlpUp from M.slab):
+// if TMA launch is refused or FAST/GEMM16 disallows it, falls back directly to cublasSgemm TN
+// on the prepared packed lp.mlpUp + swigluGrouped128K without touching M.dev.
 inline bool tryMlpUpSwigluLayer(int l, const float* xn, float* gate, int rows, int K, int I) {
   const State& s = st();
-  if (!FAST || GEMM16 || !s.prepared || l < 0 || l >= (int)s.layers.size()) return false;
+  if (!s.prepared || l < 0 || l >= (int)s.layers.size()) return false;
   const LayerPacked& lp = s.layers[l];
   if (!lp.mlpUp || lp.K != K || lp.I != I) return false;
-  return launchSwigluTma(xn, lp.mlpUpMap, gate, rows, K, I);
+  if (rows <= 0) return true;
+  if (FAST && !GEMM16 && lp.hasMlpUpMap && launchSwigluTma(xn, lp.mlpUpMap, gate, rows, K, I)) return true;
+  float* mlp = scratch<float>("mfold.mlp", (size_t)rows * (size_t)(2 * I));
+  gemmTnSgemm(xn, lp.mlpUp, mlp, rows, K, 2 * I);
+  swigluGrouped128K<<<blocks((size_t)rows * (size_t)I), 256, 0, STREAM>>>(mlp, gate, (size_t)rows, I);
+  return true;
 }
 
 // On-demand fallback for standalone tests / --probe / --ids where registerHostOnly was not called.
@@ -799,6 +832,7 @@ inline bool tryGemmTn90Ptr(const float* X, const float* Wt, float* Y, int rows, 
 
   State& s = st();
   ensureForgetHook(s);
+  if (s.forceNoLtPlan) return false;
   if (!LT) CB(cublasLtCreate(&LT));
   constexpr size_t kMaxWs = (size_t)32 << 20;
   if (!s.ltWs && hasMemHeadroom(kMaxWs)) {
@@ -851,12 +885,20 @@ inline bool tryGemmTn90Ptr(const float* X, const float* Wt, float* Y, int rows, 
   return true;
 }
 
+// Prepared hostOnly layer path for qkv (kind=0) and attnOut (kind=1).
+// Never returns false once s.prepared owns this layer (M.hostOnly dropped qkv/attnOut from M.slab):
+// on cublasLt heuristic miss or plan failure, falls back directly to cublasSgemm TN on the
+// prepared transposed Wt without touching M.dev.
 inline bool tryGemmTn90Layer(int l, int kind, const float* X, float* Y, int rows, int K, int N) {
   const State& s = st();
   if (!s.prepared || l < 0 || l >= (int)s.layers.size()) return false;
   const LayerPacked& lp = s.layers[l];
   const float* wt = (kind == 0) ? lp.qkvT : lp.attnOutT;
-  return tryGemmTn90Ptr(X, wt, Y, rows, K, N);
+  if (!wt) return false;
+  if (rows <= 0) return true;
+  if (tryGemmTn90Ptr(X, wt, Y, rows, K, N)) return true;
+  gemmTnSgemm(X, wt, Y, rows, K, N);
+  return true;
 }
 
 }  // namespace ffn90
