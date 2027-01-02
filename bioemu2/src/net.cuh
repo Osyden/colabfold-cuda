@@ -29,10 +29,40 @@ constexpr float SIGMA_DATA = 16.f;
 constexpr float NEG_INF = -1e6f;                         // the vendor's -INF (1e6): a masked logit, not -inf
 
 #ifndef LF_BE2_SAMPLER_GRAPH
-#define LF_BE2_SAMPLER_GRAPH 0
+#define LF_BE2_SAMPLER_GRAPH 1
+#define LF_BE2_SAMPLER_GRAPH_AUTO 1
+#else
+#define LF_BE2_SAMPLER_GRAPH_AUTO 0
 #endif
 #if LF_BE2_SAMPLER_GRAPH != 0 && LF_BE2_SAMPLER_GRAPH != 1
 #error "LF_BE2_SAMPLER_GRAPH must be 0 or 1"
+#endif
+
+#if LF_BE2_SAMPLER_GRAPH
+inline bool samplerGraphAutoAllowed() {
+#if LF_BE2_SAMPLER_GRAPH_AUTO
+  static std::atomic<int> cache[64]{};
+  int dev = -1;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  const int cached = cache[dev].load(std::memory_order_acquire);
+  if (cached != 0) return cached > 0;
+  int maj = 0, minr = 0, sms = 0;
+  if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&minr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  const bool ok = (maj == 12 && minr == 0 && sms == 188);
+  cache[dev].store(ok ? 1 : -1, std::memory_order_release);
+  return ok;
+#else
+  return true;
+#endif
+}
 #endif
 
 // Device-side per-step scalars and conditioning indices for CUDA-graph-captured EDM steps.
