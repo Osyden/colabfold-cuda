@@ -2095,6 +2095,7 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
 #if (LF_TRI_LIVE_PROD_SM89 || LF_MX8TRI_LIVE_SM12) && LF_TRIOUT80_F16_EXT
       bool capExt = false;
       triout80::F16Device* extDev = (allowF16 && prodLim >= 0 && prodLim < K) ? triout80::f16Device(capExt) : nullptr;
+      if (prodLim >= 0 && prodLim < K && !extDev) allowF16 = false;
       const bool needShortFill = extDev &&
           (((LF_TRIOUT80_F16_EXT & 1) && LF_TRI_LIVE_PROD_SM89 && extDev->cc == 89) ||
            ((LF_TRIOUT80_F16_EXT & 2) && LF_MX8TRI_LIVE_SM12 && (extDev->cc == 120 || extDev->cc == 121)));
