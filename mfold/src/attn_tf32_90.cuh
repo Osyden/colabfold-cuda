@@ -46,6 +46,20 @@ __device__ __forceinline__ uint32_t sw128_64x64_off(int row, int col) {
   int half = col >> 5, c32 = col & 31, c4 = (c32 >> 2) ^ (row & 7);
   return (uint32_t)((half * 2048 + row * 32 + (c4 << 2) + (c32 & 3)) * 4);
 }
+__device__ __forceinline__ float ex2Fast(float x) {
+  float r;
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+  return r;
+}
+__device__ __forceinline__ float4 transpose4x4Sub(float4 vv, int sub) {
+  float s0 = __shfl_xor_sync(0xffffffffu, (sub & 1) ? vv.x : vv.y, 1);
+  float s1 = __shfl_xor_sync(0xffffffffu, (sub & 1) ? vv.z : vv.w, 1);
+  float a0 = (sub & 1) ? s0 : vv.x, a1 = (sub & 1) ? vv.y : s0;
+  float a2 = (sub & 1) ? s1 : vv.z, a3 = (sub & 1) ? vv.w : s1;
+  float b0 = __shfl_xor_sync(0xffffffffu, (sub & 2) ? a0 : a2, 2);
+  float b1 = __shfl_xor_sync(0xffffffffu, (sub & 2) ? a1 : a3, 2);
+  return (sub & 2) ? make_float4(b0, b1, a2, a3) : make_float4(a0, a1, b0, b1);
+}
 template <int SD> __device__ __forceinline__ void wgmmaTf32N64K8(float (&d)[32], uint64_t da, uint64_t db) {
   if constexpr (SD == 0) {
     asm volatile(
@@ -181,17 +195,16 @@ attnGqa4Tf32Wgmma90K(const float* __restrict__ qkv, const float* __restrict__ K,
 
     if (t + 1 < tiles) issueK((t + 1) * BN, nxtK);
     {
-      const int vr0 = tid >> 4, f4 = tid & 15, d0 = f4 << 2;
+      const int grp = tid >> 2, sub = tid & 3, vrBlk = grp >> 2, dBlk0 = grp & 3;
+      const int vr = vrBlk * 4 + sub;
+      const bool ok = (k0 + vr) < maxLim;
+      const float* vRow = V + (size_t)(ok ? (k0 + vr) : 0) * (size_t)kStride + khOff;
       #pragma unroll
       for (int it = 0; it < 4; ++it) {
-        int vr = vr0 + it * 16;
-        float4 vv = ((k0 + vr) < maxLim)
-            ? *reinterpret_cast<const float4*>(V + (size_t)(k0 + vr) * (size_t)kStride + khOff + d0)
-            : make_float4(0.f, 0.f, 0.f, 0.f);
-        *reinterpret_cast<float*>(dynSmem + vtOff + sw128_64x64_off(d0 + 0, vr)) = vv.x;
-        *reinterpret_cast<float*>(dynSmem + vtOff + sw128_64x64_off(d0 + 1, vr)) = vv.y;
-        *reinterpret_cast<float*>(dynSmem + vtOff + sw128_64x64_off(d0 + 2, vr)) = vv.z;
-        *reinterpret_cast<float*>(dynSmem + vtOff + sw128_64x64_off(d0 + 3, vr)) = vv.w;
+        int d0 = (it * 4 + dBlk0) * 4;
+        float4 vv = ok ? *reinterpret_cast<const float4*>(vRow + d0) : make_float4(0.f, 0.f, 0.f, 0.f);
+        *reinterpret_cast<float4*>(dynSmem + vtOff + sw128_64x64_off(d0 + sub, vrBlk * 4)) =
+            transpose4x4Sub(vv, sub);
       }
     }
     wgWait<0>();
@@ -211,8 +224,8 @@ attnGqa4Tf32Wgmma90K(const float* __restrict__ qkv, const float* __restrict__ K,
 
       float mNewA = fmaxf(mA, mxA), mNewB = fmaxf(mB, mxB);
       if (__any_sync(0xffffffffu, mNewA != mA || mNewB != mB)) {
-        float corrA = (mNewA != mA && mNewA != -INFINITY) ? exp2f(mA - mNewA) : 1.f;
-        float corrB = (mNewB != mB && mNewB != -INFINITY) ? exp2f(mB - mNewB) : 1.f;
+        float corrA = (mNewA != mA && mNewA != -INFINITY) ? ex2Fast(mA - mNewA) : 1.f;
+        float corrB = (mNewB != mB && mNewB != -INFINITY) ? ex2Fast(mB - mNewB) : 1.f;
         lA *= corrA; lB *= corrB; mA = mNewA; mB = mNewB;
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -223,10 +236,10 @@ attnGqa4Tf32Wgmma90K(const float* __restrict__ qkv, const float* __restrict__ K,
       float sumA = 0.f, sumB = 0.f;
       #pragma unroll
       for (int j = 0; j < 8; ++j) {
-        float p0 = exp2f(s[4 * j + 0] * scaleLog2 - mA);
-        float p1 = exp2f(s[4 * j + 1] * scaleLog2 - mA);
-        float p2 = exp2f(s[4 * j + 2] * scaleLog2 - mB);
-        float p3 = exp2f(s[4 * j + 3] * scaleLog2 - mB);
+        float p0 = ex2Fast(fmaf(s[4 * j + 0], scaleLog2, -mA));
+        float p1 = ex2Fast(fmaf(s[4 * j + 1], scaleLog2, -mA));
+        float p2 = ex2Fast(fmaf(s[4 * j + 2], scaleLog2, -mB));
+        float p3 = ex2Fast(fmaf(s[4 * j + 3], scaleLog2, -mB));
         sumA += p0 + p1; sumB += p2 + p3;
         int col = j * 8 + tig * 2;
         *reinterpret_cast<float2*>(dynSmem + myPOff + sw128_64x64_off(lrA, col)) = make_float2(p0, p1);
@@ -250,8 +263,8 @@ attnGqa4Tf32Wgmma90K(const float* __restrict__ qkv, const float* __restrict__ K,
       mxA = fmaxf(mxA, __shfl_xor_sync(0xffffffffu, mxA, 1)); mxA = fmaxf(mxA, __shfl_xor_sync(0xffffffffu, mxA, 2));
       mxB = fmaxf(mxB, __shfl_xor_sync(0xffffffffu, mxB, 1)); mxB = fmaxf(mxB, __shfl_xor_sync(0xffffffffu, mxB, 2));
       float mNewA = fmaxf(mA, mxA), mNewB = fmaxf(mB, mxB);
-      float corrA = (mNewA == -INFINITY) ? 1.f : exp2f(mA - mNewA);
-      float corrB = (mNewB == -INFINITY) ? 1.f : exp2f(mB - mNewB);
+      float corrA = (mNewA == -INFINITY) ? 1.f : ex2Fast(mA - mNewA);
+      float corrB = (mNewB == -INFINITY) ? 1.f : ex2Fast(mB - mNewB);
       lA *= corrA; lB *= corrB; mA = mNewA; mB = mNewB;
       #pragma unroll
       for (int j = 0; j < 8; ++j) {
@@ -261,10 +274,10 @@ attnGqa4Tf32Wgmma90K(const float* __restrict__ qkv, const float* __restrict__ K,
       float sumA = 0.f, sumB = 0.f;
       #pragma unroll
       for (int j = 0; j < 8; ++j) {
-        float p0 = (s[4 * j + 0] == -INFINITY) ? 0.f : exp2f(s[4 * j + 0] - mA);
-        float p1 = (s[4 * j + 1] == -INFINITY) ? 0.f : exp2f(s[4 * j + 1] - mA);
-        float p2 = (s[4 * j + 2] == -INFINITY) ? 0.f : exp2f(s[4 * j + 2] - mB);
-        float p3 = (s[4 * j + 3] == -INFINITY) ? 0.f : exp2f(s[4 * j + 3] - mB);
+        float p0 = (s[4 * j + 0] == -INFINITY) ? 0.f : ex2Fast(s[4 * j + 0] - mA);
+        float p1 = (s[4 * j + 1] == -INFINITY) ? 0.f : ex2Fast(s[4 * j + 1] - mA);
+        float p2 = (s[4 * j + 2] == -INFINITY) ? 0.f : ex2Fast(s[4 * j + 2] - mB);
+        float p3 = (s[4 * j + 3] == -INFINITY) ? 0.f : ex2Fast(s[4 * j + 3] - mB);
         sumA += p0 + p1; sumB += p2 + p3;
         int col = j * 8 + tig * 2;
         *reinterpret_cast<float2*>(dynSmem + myPOff + sw128_64x64_off(lrA, col)) = make_float2(p0, p1);
