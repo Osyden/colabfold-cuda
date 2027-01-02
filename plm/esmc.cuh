@@ -2273,7 +2273,10 @@ inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::
   float* x = scratch<float>("esmc.x", R * C);
 #if (LF_PLM_MASKED_OPT & 2)
   const bool m3cOn = maskedCollapse && maskedCollapse->copies > 1 && lastState < 0 && !shimXn &&
-                     maskedCollapse->N * maskedCollapse->copies == (int)R && e.layers >= 2 &&
+#if LF_ESMC_ASVD
+                     false &&
+#endif
+                     (size_t)maskedCollapse->N * (size_t)maskedCollapse->copies == R && e.layers >= 2 &&
                      C == e.heads * 64;
   if (!m3cOn) {
     embedK<<<blocks((C & 3) == 0 ? R * (size_t)(C >> 2) : R * C), 256, 0, STREAM>>>(ids, W(towerKey("embed/weights")), x, (int)R, C);

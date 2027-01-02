@@ -276,7 +276,11 @@ static void writeMasked(const masked::Head& head, const int* tokens, int n, cons
   std::vector<EsmcChainBatch> runs;
   if (!esm2Model && copies > 1) runs.push_back({0, N, (size_t)copies});
 #if (LF_PLM_MASKED_OPT & 2)
-  const bool m3c = copies > 1 && layers >= 2 && C == (C / 64) * 64 &&
+  const bool m3c = copies > 1 && layers >= 2 &&
+                   (esm2Model ? (C == t.heads * 64) : (C == (C / 64) * 64)) &&
+#if LF_ESMC_ASVD
+                   esm2Model &&
+#endif
                    !(esm2Model && (!PLM_ESM2_OPT || LF_ESM2_FP8_ENABLED));
   int* wtCompact = m3c ? esm2::cacheScratch<int>("plm.masked.wt", N + 1) : nullptr;
   int* maskPos = m3c ? esm2::cacheScratch<int>("plm.masked.mpos", copies) : nullptr;
@@ -761,24 +765,21 @@ static int run(int argc, char** argv) {
     const int chains = esm2Model && !head && layer > 0 ? esm2Group(records, first, width) : 1;
     const int n = (int)r.sequence.size();
 #if (LF_PLM_MASKED_OPT & 1)
-    const int plannedCopies = head ? planMaskedCopies(n, esm2Model, width, ffn, graph) : 0;
+    int plannedCopies = head ? planMaskedCopies(n, esm2Model, width, ffn, graph) : 0;
+    if (head && !esm2Model && plannedCopies > 1 && !esmcChainFlashReady(plannedCopies * (n + 2), width / 64, width))
+      plannedCopies = 1;
 #endif
 #if LF_PLM_MASKED_OPT
+    const int expectedCopies = head ? (
+#if (LF_PLM_MASKED_OPT & 1)
+        plannedCopies
+#else
+        ((!esm2Model && maskedGroup(n) > 1 && !esmcChainFlashReady(maskedGroup(n) * (n + 2), width / 64, width)) ? 1 : maskedGroup(n))
+#endif
+        ) : 0;
     if (graph && (replay.length != (size_t)n || replay.maskedMode != (head != nullptr) ||
-                  (head && replay.copies != (
-#if (LF_PLM_MASKED_OPT & 1)
-                      plannedCopies
-#else
-                      maskedGroup(n)
-#endif
-                      )))) {
-      replay.reset((size_t)n, head ? (
-#if (LF_PLM_MASKED_OPT & 1)
-          plannedCopies
-#else
-          maskedGroup(n)
-#endif
-          ) : 0, head != nullptr);
+                  (head && replay.copies != expectedCopies))) {
+      replay.reset((size_t)n, expectedCopies, head != nullptr);
     }
 #else
     if (graph && replay.length != r.sequence.size()) replay.reset(r.sequence.size());

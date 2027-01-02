@@ -1042,8 +1042,12 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
 #if LF_PLM_PERSIST_W16_CACHE
   persist = persist || (w16Cache().enabled && w16Cache().admit);
 #endif
-  auto fp8 = prepareFp8(t, state > 0 ? std::min(state, t.layers) : t.layers, R, chains, persist,
-                        {x, xh, qkv, ctx, h, cosSin, out, idsDevWrapped, useFlash ? ctx : S});
+  std::shared_ptr<Fp8Tower> fp8;
+#if (LF_PLM_MASKED_OPT & 2)
+  if (!m3cBase)
+#endif
+    fp8 = prepareFp8(t, state > 0 ? std::min(state, t.layers) : t.layers, R, chains, persist,
+                     {x, xh, qkv, ctx, h, cosSin, out, idsDevWrapped, useFlash ? ctx : S});
 #endif
 #line 783
   bool attnNormReady = false;
