@@ -92,9 +92,9 @@ template <class PT> __device__ __forceinline__ void pairSt2(float* p, size_t i, 
 #endif
 // EIGHT false: never ln8.cuh's form, whose registers a kernel of four blocks an SM does not have
 #if LF_TRIM16_SM89
-template <int C, int R, int WARPS, class PT = float, bool FAST_VAR = false, int MAX_B = LN_ROWS_IN_FLIGHT, bool EIGHT = true, bool TRIM16 = false, class RowOf>
+template <int C, int R, int WARPS, class PT = float, bool FAST_VAR = false, int MAX_B = LN_ROWS_IN_FLIGHT, bool EIGHT = true, bool TRIM16 = false, bool VECTORIZE = true, class RowOf>
 #else
-template <int C, int R, int WARPS, class PT = float, bool FAST_VAR = false, int MAX_B = LN_ROWS_IN_FLIGHT, bool EIGHT = true, class RowOf>
+template <int C, int R, int WARPS, class PT = float, bool FAST_VAR = false, int MAX_B = LN_ROWS_IN_FLIGHT, bool EIGHT = true, bool VECTORIZE = true, class RowOf>
 #endif
 __device__ __forceinline__ void lnRowsToShared(const float* __restrict__ x, RowOf rowOf, const float* __restrict__ scale,
                                                const float* __restrict__ offset, half* Xs, int LDX, int warp, int lane) {
@@ -115,9 +115,9 @@ __device__ __forceinline__ void lnRowsToShared(const float* __restrict__ x, RowO
                                   : (MAX_B >= 4 && RPW % 4 == 0) ? 4 : ((MAX_B >= 2 && RPW % 2 == 0) ? 2 : 1), K = C / 32;
 #if LN_VEC16
 #if LF_TRIM16_SM89
-  if constexpr (!std::is_same_v<PT, float> && K >= LN_VEC_MIN_K && K % 2 == 0 && MAX_B > 1 && !TRIM16) {
+  if constexpr (VECTORIZE && !std::is_same_v<PT, float> && K >= LN_VEC_MIN_K && K % 2 == 0 && MAX_B > 1 && !TRIM16) {
 #else
-  if constexpr (!std::is_same_v<PT, float> && K >= LN_VEC_MIN_K && K % 2 == 0 && MAX_B > 1) {
+  if constexpr (VECTORIZE && !std::is_same_v<PT, float> && K >= LN_VEC_MIN_K && K % 2 == 0 && MAX_B > 1) {
 #endif
     // a bf16 row 4/8/16 bytes a lane (including C 384 -> K 12 -> VEC 4 uint2 loads/stores, where K % 8 == 0 left
     // OpenDDE's 384-channel triangleOutK and transitionUpK on 2-byte scalar loads): a lane's channels

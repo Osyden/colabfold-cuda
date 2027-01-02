@@ -1370,15 +1370,28 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
     }
   } else {
     static_assert(R % XROUNDS == 0 && (R / XROUNDS) % 16 == 0 && (R / XROUNDS) % WARPS == 0, "whole warps' rows a round");
-    constexpr int XR = R / XROUNDS;
-    issue(stepOf(0), 0);                // (the stages have memory of their own here)
-#pragma unroll 1
-    for (int rd = 0; rd < XROUNDS; ++rd) {
-#if LF_TRIM16_SM89
-      lnRowsToShared<C, XR, WARPS, PT, false, 1, true, TRIM16 && LF_TRIM16_SM89_LN>(pair, [&](int r) { return pairOf(row0 + rd * XR + r); }, lnScale, lnOffset, Xs, LDX, warp, lane);
+    // 64 normalized rows take 33,792 bytes. Borrow the weight stages
+    // until the last warp has read its rows, then issue the first weight tile.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && defined(LF_TRIIN4_ADA) && LF_TRIIN4_ADA
+    constexpr bool four = C == 256 && WARPS == 16 && XROUNDS == 8 && MT == 1 &&
+                          !BIAS && !IS_TRIM16 && !IS_OSC && std::is_same_v<T2, half> &&
+                          std::is_same_v<TA, __nv_fp8_e4m3> && std::is_same_v<PT, __nv_bfloat16>;
 #else
-      lnRowsToShared<C, XR, WARPS, PT, false, 1>(pair, [&](int r) { return pairOf(row0 + rd * XR + r); }, lnScale, lnOffset, Xs, LDX, warp, lane);
+    constexpr bool four = false;
 #endif
+    constexpr int rounds = four ? 4 : XROUNDS;
+    constexpr int XR = R / rounds;
+    static_assert(!four || XR * LDX * sizeof(half) <= 2 * STAGE + (R / XROUNDS) * LDX * sizeof(half));
+    if constexpr (four) Xs = reinterpret_cast<half*>(smem);
+    else issue(stepOf(0), 0);
+#pragma unroll 1
+    for (int rd = 0; rd < rounds; ++rd) {
+      // Two rows in flight, preserving the scalar channel reduction order.
+      lnRowsToShared<C, XR, WARPS, PT, false, four ? 2 : 1, true,
+#if LF_TRIM16_SM89
+                     TRIM16 && LF_TRIM16_SM89_LN,
+#endif
+                     !four>(pair, [&](int r) { return pairOf(row0 + rd * XR + r); }, lnScale, lnOffset, Xs, LDX, warp, lane);
       __syncthreads();
       if (warp * 16 / XR == rd) {
 #pragma unroll
@@ -1386,6 +1399,7 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
       }
       __syncthreads();                  // the round's warps have their fragments: the next round's rows go there
     }
+    if constexpr (four) issue(stepOf(0), 0);
   }
   const int lrBase = warp * (16 * MT) + g;
   const int ch0 = (int)threadIdx.x / (R / 8), r8 = ((int)threadIdx.x % (R / 8)) * 8;
