@@ -15,6 +15,7 @@
 #pragma once
 #include "../af3/src/kshard.h"
 #include "../af3/src/common.cuh"
+#include "masked_opt.cuh"
 
 #ifndef LF_PLM_PERSIST_W16_CACHE
 #define LF_PLM_PERSIST_W16_CACHE 1
@@ -393,7 +394,7 @@ __global__ void biasRopeK(float* __restrict__ qkv, const float* __restrict__ bia
 #else
 ;
 #endif
-#if LF_ESM2_FLASH && PLM_ESM2_OPT && defined(LF_AF3_MAIN_TU)
+#if LF_ESM2_FLASH && PLM_ESM2_OPT && (defined(LF_AF3_MAIN_TU) || defined(LF_PLM_MAIN_TU))
 #if LF_ESM2_FLASH == 2
 // Same pairs and float expressions as biasRopeK, with the half conversion
 // at the store. No subsequent consumer needs the float QKV on this path.
@@ -942,12 +943,16 @@ inline void releaseHalfStorage(bool preserveAdmit) {
 // state in 0..layers-1, the residual stream after that many blocks (0 the embedding), no block past it run (cf-plm --layer)
 // earlier receives the residue rows for each preceding state before the next block overwrites them.
 inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* out, int state = -1,
-                       const std::function<void(int, const float*)>& earlier = {}, int chains = 1, bool oneMask = false) {
+                       const std::function<void(int, const float*)>& earlier = {}, int chains = 1, bool oneMask = false
+#if (LF_PLM_MASKED_OPT & 2)
+                       , const int* wtCompact = nullptr, const int* maskPos = nullptr
+#endif
+                       ) {
   const int N = n + 2, R = N * chains, C = t.C;
   // Masked copies can share one projection GEMM. Ordinary FASTA records keep
   // their single-chain GEMM dimensions for byte parity with --sequence.
   const int groups = oneMask ? 1 : chains;
-#if LF_ESM2_FLASH && PLM_ESM2_OPT && defined(LF_AF3_MAIN_TU)
+#if LF_ESM2_FLASH && PLM_ESM2_OPT && (defined(LF_AF3_MAIN_TU) || defined(LF_PLM_MAIN_TU))
   // Start beyond runSoftmax's warp path. h is idle until FC1 and must
   // hold one [N, 4C] half pack. biasRopeK uses a signed index per pair.
   const bool useFlash = N > 544 && state < 0 && !earlier && !proc().f32 && lfmath::allowApprox() &&
@@ -1008,11 +1013,23 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
   const size_t rcVec = (C & 3) == 0 ? (size_t)R * (C >> 2) : (size_t)R * C;
   const size_t rFfnVec = (t.ffn & 3) == 0 ? (size_t)R * (t.ffn >> 2) : (size_t)R * t.ffn;
   // ESM2 token dropout zeros the mask and corrects for its observed fraction, counting BOS and EOS.
+#if (LF_PLM_MASKED_OPT & 2)
+  const bool m3cBase = PLM_ESM2_OPT && wtCompact && maskPos && oneMask && chains > 1 && state < 0 && !earlier &&
+                       t.layers >= 2 && C == t.heads * 64;
+  if (!m3cBase) {
+    unsigned grid = blocks(PLM_ESM2_OPT ? rcVec : (size_t)R * C);
+    if (oneMask)
+      embedK<true><<<grid, 256, 0, STREAM>>>(idsDevWrapped, Wf("esm2/embed/weights"), x, R, C, t.embedScale / (1.f - 1.f / N));
+    else
+      embedK<false><<<grid, 256, 0, STREAM>>>(idsDevWrapped, Wf("esm2/embed/weights"), x, R, C, t.embedScale);
+  }
+#else
   unsigned grid = blocks(PLM_ESM2_OPT ? rcVec : (size_t)R * C);
   if (oneMask)
     embedK<true><<<grid, 256, 0, STREAM>>>(idsDevWrapped, Wf("esm2/embed/weights"), x, R, C, t.embedScale / (1.f - 1.f / N));
   else
     embedK<false><<<grid, 256, 0, STREAM>>>(idsDevWrapped, Wf("esm2/embed/weights"), x, R, C, t.embedScale);
+#endif
   const float one = 1.f, zero = 0.f;
   auto stateOut = [&] {      // (the residues' rows, BOS and EOS dropped)
     for (int i = 0; i < chains; ++i)
@@ -1025,23 +1042,84 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
 #if LF_PLM_PERSIST_W16_CACHE
   persist = persist || (w16Cache().enabled && w16Cache().admit);
 #endif
-  auto fp8 = prepareFp8(t, state > 0 ? std::min(state, t.layers) : t.layers, R, chains, persist,
-                        {x, xh, qkv, ctx, h, cosSin, out, idsDevWrapped, useFlash ? ctx : S});
+  std::shared_ptr<Fp8Tower> fp8;
+#if (LF_PLM_MASKED_OPT & 2)
+  if (!m3cBase)
+#endif
+    fp8 = prepareFp8(t, state > 0 ? std::min(state, t.layers) : t.layers, R, chains, persist,
+                     {x, xh, qkv, ctx, h, cosSin, out, idsDevWrapped, useFlash ? ctx : S});
 #endif
 #line 783
   bool attnNormReady = false;
   bool finalDone = false;
+#if (LF_PLM_MASKED_OPT & 2)
+#if LF_ESM2_FP8_ENABLED
+  const bool m3c = m3cBase && !fp8;
+#else
+  const bool m3c = m3cBase;
+#endif
+  if (m3cBase && !m3c) {
+    unsigned grid = blocks(rcVec);
+    embedK<true><<<grid, 256, 0, STREAM>>>(idsDevWrapped, Wf("esm2/embed/weights"), x, R, C, t.embedScale / (1.f - 1.f / N));
+  }
+  if (m3c) {
+    const int Rc = N + 1;
+    float* xc = cacheScratch<float>("esm2.m3c.xc", (size_t)Rc * C);
+    float* qkvc = cacheScratch<float>("esm2.m3c.qkvc", (size_t)Rc * 3 * C);
+    unsigned gridC = blocks((C & 3) == 0 ? (size_t)Rc * (C >> 2) : (size_t)Rc * C);
+    embedK<true><<<gridC, 256, 0, STREAM>>>(wtCompact, Wf("esm2/embed/weights"), xc, Rc, C, t.embedScale / (1.f - 1.f / N));
+    runLayerNorm(xc, xh, Rc, C, Wf(blockName(0, "attn_norm", "scale")), Wf(blockName(0, "attn_norm", "offset")));
+    gemmPre(xh, { blockName(0, "q", "weights"), blockName(0, "k", "weights"), blockName(0, "v", "weights") }, qkvc, Rc, C, 3 * C, 0.f, 1);
+    masked_m3c::expandLayer0K<<<dim3((unsigned)N, (unsigned)chains), 256, 0, STREAM>>>(
+        xc, qkvc, maskPos, x, qkv, N, chains, C);
+  }
+#endif
   for (int l = 0; l < t.layers; ++l) {
     if (earlier) for (int i = 0; i < chains; ++i) earlier(l, x + ((size_t)i * N + 1) * C);
     auto weight = [&](const char* module, const char* leaf) { return blockName(l, module, leaf); };
 #if PLM_ESM2_OPT
+#if (LF_PLM_MASKED_OPT & 2)
+    if (m3c && l == t.layers - 1) {
+      if (!attnNormReady) runLayerNorm(x, xh, R, C, Wf(weight("attn_norm", "scale")), Wf(weight("attn_norm", "offset")));
+      attnNormReady = false;
+      gemmPre(xh, { weight("q", "weights"), weight("k", "weights"), weight("v", "weights") }, qkv, R, C, 3 * C, 0.f, 1);
+      const float* qbF = qkvBias(l, t.layers, C);
+      for (int i = 0; i < chains; ++i) {
+        biasRopeK<<<blocks((size_t)N * t.heads * 32), 256, 0, STREAM>>>(qkv + (size_t)i * N * 3 * C, qbF, cosSin, N, t.heads, C);
+      }
+      float* xDiag = cacheScratch<float>("esm2.m3c.diagx", (size_t)chains * C);
+      masked_m3c::diagAttnK<float, half><<<dim3(t.heads, (unsigned)chains), 128, 0, STREAM>>>(
+          qkv, (size_t)3 * C, qkv + C, (size_t)3 * C, qkv + 2 * C, (size_t)3 * C,
+          maskPos, xh, N, t.heads, chains, 0.125f);
+      masked_m3c::gatherDiagK<<<(unsigned)chains, 256, 0, STREAM>>>(x, maskPos, xDiag, N, chains, C);
+      gemmPre(xh, { weight("attn_out", "weights") }, xDiag, chains, C, C, 1.f, 1);
+      runLayerNorm(xDiag, xh, chains, C, Wf(weight("ffn_norm", "scale")), Wf(weight("ffn_norm", "offset")), Wf(weight("attn_out", "bias")));
+      gemmPre(xh, { weight("fc1", "weights") }, h, chains, C, t.ffn, 0.f, 1);
+      const size_t dFfnVec = (t.ffn & 3) == 0 ? (size_t)chains * (t.ffn >> 2) : (size_t)chains * t.ffn;
+      biasGeluToHalfK<<<blocks(dFfnVec), 256, 0, STREAM>>>(h, Wf(weight("fc1", "bias")), xh, chains, t.ffn);
+      gemmPre(xh, { weight("fc2", "weights") }, xDiag, chains, t.ffn, C, 1.f, 1);
+      runLayerNorm(xDiag, out, chains, C, Wf("esm2/final_norm/scale"), Wf("esm2/final_norm/offset"), Wf(weight("fc2", "bias")));
+      finalDone = true;
+      break;
+    }
+#endif
 #if LF_ESM2_FP8_ENABLED
     auto project16 = [&] {
 #endif
 #line 789
+#if (LF_PLM_MASKED_OPT & 2)
+    if (!(m3c && l == 0)) {
+      if (!attnNormReady) runLayerNorm(x, xh, R, C, Wf(weight("attn_norm", "scale")), Wf(weight("attn_norm", "offset")));
+      attnNormReady = false;
+      gemmPre(xh, { weight("q", "weights"), weight("k", "weights"), weight("v", "weights") }, qkv, R, C, 3 * C, 0.f, groups);
+    } else {
+      attnNormReady = false;
+    }
+#else
     if (!attnNormReady) runLayerNorm(x, xh, R, C, Wf(weight("attn_norm", "scale")), Wf(weight("attn_norm", "offset")));
     attnNormReady = false;
     gemmPre(xh, { weight("q", "weights"), weight("k", "weights"), weight("v", "weights") }, qkv, R, C, 3 * C, 0.f, groups);
+#endif
 #if LF_ESM2_FP8_ENABLED
     };
     auto attend = [&](const Fp8Layer* p, const float* sx) {
@@ -1062,7 +1140,7 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
       }
 #endif
 #line 796
-#if LF_ESM2_FLASH && PLM_ESM2_OPT && defined(LF_AF3_MAIN_TU)
+#if LF_ESM2_FLASH && PLM_ESM2_OPT && (defined(LF_AF3_MAIN_TU) || defined(LF_PLM_MAIN_TU))
       if (useFlash) {
         half* packed = reinterpret_cast<half*>(h);
 #if LF_ESM2_FP8_ENABLED

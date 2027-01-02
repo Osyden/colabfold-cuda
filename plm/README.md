@@ -69,8 +69,7 @@ fold's `--save-plm-embeddings` is `cf-plm`'s output.
 On a card with FP8 (compute capability 8.9 and up: L4, RTX, Hopper, Blackwell) the default runs ESM-C's
 int8 weights as e4m3 when there is room for the copy, as the folds do - a further approximation, not measured
 against the float models; `--no-fp8` or `--f32` keeps the int8 path. On a card without FP8 (A100, T4) the three
-modes are identical on int8 weights, and `--f32` chooses float32 arithmetic only with a float `--weights`. ESM2
-has no FP8 form and runs the same in every mode.
+modes are identical on int8 weights, and `--f32` chooses float32 arithmetic only with a float `--weights`. Standalone `cf-plm` defaults to `LF_ESM2_FP8=0` (same across modes), while `--define=LF_ESM2_FP8=1` conditionally enables `esm2_fp8` on `sm_89+` (via `ef2/src/ops.cuh` defining `LF_EF2_BUILD 1`).
 
 ## Masked log probabilities
 
