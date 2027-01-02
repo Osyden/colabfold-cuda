@@ -1689,14 +1689,14 @@ LF_ONCE_H TransW& getTransW(const std::string& Tn, int TI, bool need8)
   if (need8 && !w.w2e) {
     const size_t e2 = (size_t)TI * CZ;
     const float mx2 = absMaxH(w.w2, e2);
-    w.s2 = mx2 > 0 ? exp2f(floorf(log2f(448.f / mx2))) : 1.f;
+    w.s2 = !std::isfinite(mx2) ? std::nanf("") : (mx2 > 0.f ? exp2f(floorf(log2f(448.f / mx2))) : 1.f);
     w.w2e = wpool<uint8_t>(e2);
     transW2e4K<<<(unsigned)((e2 + 255) / 256), 256, 0, STREAM>>>(w.w2, w.w2e, w.s2, e2, TI);
   }
   if (need8 && !w.w1e) {
     const size_t e1 = (size_t)2 * TI * CZ;
     const float mx1 = absMaxH(w.w1, e1);
-    w.s1 = mx1 > 0 ? exp2f(floorf(log2f(448.f / mx1))) : 1.f;
+    w.s1 = !std::isfinite(mx1) ? std::nanf("") : (mx1 > 0.f ? exp2f(floorf(log2f(448.f / mx1))) : 1.f);
     w.w1e = wpool<uint8_t>(e1);
     transW1InterleavedE4K<<<(unsigned)((e1 + 255) / 256), 256, 0, STREAM>>>(w.w1, w.w1e, w.s1, TI);
   }
@@ -1893,7 +1893,8 @@ LF_ONCE_H TriOutW& getTriOutW(const std::string& Tn, bool need8)
     const size_t e = (size_t)CZ * CZ;
     w.w8 = wpool<uint8_t>(2 * e);
     const float mg = absMaxH(w.wp, e), mp = absMaxH(w.wp + e, e);
-    w.sg = mg > 0 ? exp2f(floorf(log2f(448.f / mg))) : 1.f; w.sp = mp > 0 ? exp2f(floorf(log2f(448.f / mp))) : 1.f;
+    w.sg = !std::isfinite(mg) ? std::nanf("") : (mg > 0.f ? exp2f(floorf(log2f(448.f / mg))) : 1.f);
+    w.sp = !std::isfinite(mp) ? std::nanf("") : (mp > 0.f ? exp2f(floorf(log2f(448.f / mp))) : 1.f);
     pack8K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(w.wp, w.w8, w.sg, e);
     pack8K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(w.wp + e, w.w8 + e, w.sp, e);
   }

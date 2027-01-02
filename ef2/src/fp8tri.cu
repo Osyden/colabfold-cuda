@@ -503,10 +503,16 @@ __global__ void triTiles8K(const half* __restrict__ wt, F8* __restrict__ out, in
   out[t] = F8(__half2float(wt[(size_t)tile * Cc * 16 + (size_t)k * 16 + nn]) * s);
 }
 __global__ void absMaxHalfK(const half* __restrict__ w, size_t n, unsigned* __restrict__ out) {
-  float m = 0.f;
-  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) m = fmaxf(m, fabsf(__half2float(w[i])));
-  for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(~0u, m, o));
-  if ((threadIdx.x & 31) == 0) atomicMax(out, __float_as_uint(m));
+  unsigned m = 0u;
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+    const unsigned a = __float_as_uint(__half2float(w[i])) & 0x7FFFFFFFu;
+    if (a > m) m = a;
+  }
+  for (int o = 16; o; o >>= 1) {
+    const unsigned v = __shfl_xor_sync(~0u, m, o);
+    if (v > m) m = v;
+  }
+  if ((threadIdx.x & 31) == 0 && m != 0u) atomicMax(out, m > 0x7F800000u ? 0x7FC00000u : m);
 }
 void launchTriTiles8(const half* wt, F8* out, int Cc, float s, cudaStream_t stream) {
   const size_t n = (size_t)5 * Cc * Cc;

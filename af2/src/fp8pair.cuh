@@ -63,12 +63,20 @@ inline const f8m::W& triTiles8(const std::string& key, const half* wt, int C) {
   unsigned hm = 0;
   CK(cudaMemcpyAsync(&hm, dm, 4, cudaMemcpyDeviceToHost, STREAM));
   CK(cudaStreamSynchronize(STREAM));
-  float mx; memcpy(&mx, &hm, 4);
-  int k = 0;
-  if (mx > 0.f) { while (mx * ldexpf(1.f, k + 1) <= 448.f) ++k; while (mx * ldexpf(1.f, k) > 448.f) --k; }
-  f8m::W r; r.inv = ldexpf(1.f, -k);
+  float scale = 1.f;
+  f8m::W r;
+  if ((hm & 0x7F800000u) == 0x7F800000u) {
+    scale = std::nanf("");
+    r.inv = std::nanf("");
+  } else {
+    float mx; memcpy(&mx, &hm, 4);
+    int k = 0;
+    if (mx > 0.f) { while (mx * ldexpf(1.f, k + 1) <= 448.f) ++k; while (mx * ldexpf(1.f, k) > 448.f) --k; }
+    scale = ldexpf(1.f, k);
+    r.inv = ldexpf(1.f, -k);
+  }
   F8* o = wpool<F8>(n);
-  triTiles8K<<<blocks(n), 256, 0, STREAM>>>(wt, o, C, ldexpf(1.f, k));
+  triTiles8K<<<blocks(n), 256, 0, STREAM>>>(wt, o, C, scale);
   r.wt = o;
   return cache[key] = r;
 }
