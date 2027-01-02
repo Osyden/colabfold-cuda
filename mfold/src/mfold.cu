@@ -544,6 +544,9 @@ int main(int argc, char** argv) {
     if (hd == 64 && nkv > 0 && nh == 4 * nkv) mfold_fast::registerHostOnly(weights);
   }
 #endif
+#if LF_MFOLD_FFN90
+  if (M.hostOnly.empty()) (void)mfold::ffn90::registerHostOnly(weights);
+#endif
   M.load(weights);
   mfold::Config c = mfold::readConfig();
   if (c.tokPosCount < RING || (long long)c.tokPos0 + RING > c.vocab) {
@@ -560,6 +563,15 @@ int main(int argc, char** argv) {
     mfold_fast::prepareWeights(c);
   }
   memReport("mfold: post-upload");
+#endif
+#if LF_MFOLD_FFN90
+  if (!M.hostOnly.empty() && c.layers > 0) {
+    bool bf16Active = false;
+#if LF_MFOLD_FAST
+    bf16Active = fastBf16Enabled() && mfold_fast::st().ready;
+#endif
+    if (!bf16Active) mfold::ffn90::prepareWeights(c.layers, c.hidden, c.heads, c.kvHeads, c.headDim, c.inter);
+  }
 #endif
   if (2 * L + 9 > c.ctx) {
     fprintf(stderr, "Error: %d residues need %d tokens, past the model's %d\n", L, 2 * L + 9, c.ctx);
