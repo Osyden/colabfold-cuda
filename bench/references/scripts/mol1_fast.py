@@ -32,12 +32,13 @@ for name in only:
     log = p.stdout + p.stderr
     fw = [float(x) for x in re.findall(r"Model forward time:\s*([\d.]+)", log)]
     if p.returncode or len(fw) < (1 if E2E else 2): print(name, "FAILED rc", p.returncode, log[-3000:]); continue
+    # Every measurement ends with a saved structure, as in if2_fast.py: a zero exit
+    # and a timing marker alone can still describe a run that saved no result.
+    if not any(q.is_file() and q.stat().st_size for q in out.rglob("*")
+               if q.name.lower().endswith((".cif", ".cif.gz", ".mmcif", ".mmcif.gz", ".pdb", ".pdb.gz"))):
+        print(name, "FAILED: no nonempty structure", flush=True)
+        continue
     if E2E:
-        # The end-to-end measurement ends with a saved structure, as in if2_fast.py.
-        if not any(q.is_file() and q.stat().st_size for q in out.rglob("*")
-                   if q.name.lower().endswith((".cif", ".cif.gz", ".mmcif", ".mmcif.gz", ".pdb", ".pdb.gz"))):
-            print(name, "FAILED: no nonempty structure", flush=True)
-            continue
         print("e2e mol1", ARM, name, {"process_s": round(t, 1)}, flush=True)
         continue
     res[name] = {"process_s": round(t, 1), "first_ms": round(fw[0] * 1000), "warm_ms": round(fw[1] * 1000), "gpu_peak_mib": max(mem)}
