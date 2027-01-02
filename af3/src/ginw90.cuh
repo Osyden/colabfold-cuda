@@ -9,6 +9,7 @@
 #include "kshard.h"
 #include "bilin_qk16_flags.h"
 #include "chai_gin256_flags.h"
+#include "wide_kv16_pack_flags.h"
 #ifndef LF_MOL1_SHORT320
 #define LF_MOL1_SHORT320 0   // Mol-1 narrow trunk, Hopper 16-bit 193..256 only (ginw90_short320.cuh)
 #endif
@@ -2580,6 +2581,9 @@ inline LF_TLS bool BIAS_RES_MODEL = false;
 #if LF_P2_GIN256_HACC
 inline LF_TLS bool P2_HACC256_MODEL = false;
 #endif
+#if LF_WIDE_KV16_PACK
+inline LF_TLS bool KV16_WRITTEN = false;
+#endif
 #if LF_CHAI_GIN256_HACC
 inline LF_TLS bool CHAI_HACC256_MODEL = false;
 #endif
@@ -2674,6 +2678,9 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
 #endif
     flushTout16();
   };
+#if LF_WIDE_KV16_PACK
+  KV16_WRITTEN = false;
+#endif
 #if LF_GIN256_HACC_ANY
   if ((C != 320 && C != 384 && C != 448 && C != 512 && !(C == 256 && (fp8TriHopper() || p2Hacc256Ok(C, NQ, heads)))) ||
       (NQ != 4 * C && !(LF_BILINEAR_QK_D16 && !fp8TriHopper() && mode16() >= 2 && (C == 320 || C == 384) && NQ == 3 * C)) ||
@@ -2727,6 +2734,28 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
         p.tm_vt = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, out, {(uint64_t)(2 * NQ), wRows, 1}, {(uint64_t)(2 * NQ), wRows * 2 * NQ}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
       }
 #endif
+#if LF_WIDE_KV16_PACK && defined(LF_AF3_MAIN_TU)
+      const bool pack16 = (kvPack != nullptr) && (q8s != 0.f) && !qk16 &&
+                          (C == 256 || C == 320 || C == 384) &&
+                          (q0 == 0) && (rows == (size_t)n * n) && (wRows == rows) && (heads * 32 == C);
+      if (kvPack && !pack16) {
+        fprintf(stderr, "ginw90: 16-bit packed KV asked for unsupported shape (C=%d heads=%d q8s=%g)\n", C, heads, q8s);
+        lfExit(1);
+      }
+      if (pack16) {
+        const uint32_t kt = (uint32_t)((n + 63) / 64);
+        const uint32_t rg4 = (uint32_t)((n + 3) / 4);
+        p.kvPack = kvPack;
+        p.tiles = (int)(rg4 * kt * 2u);
+        p.pr0 = (unsigned)(((1ULL << 31) + (uint64_t)kt - 1ULL) / (uint64_t)kt);
+        p.prHi = (unsigned)kt;
+        p.packRows = (unsigned)(rg4 * 4u * kt);
+        p.tm_vt = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, out,
+                             {(uint64_t)(2 * C), (uint64_t)n, (uint64_t)n},
+                             {(uint64_t)(2 * C), (uint64_t)n * (uint64_t)(2 * C)},
+                             {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
+      }
+#endif
 #if defined(LF_AF3_MAIN_TU)
 #if LF_GOUT16_GIN_WIDE
       if (fromRow16 && fromRow16->g16) {
@@ -2760,7 +2789,13 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
 #endif
         if (!hacc || fp8Asked90() || !approxAllowed(2) || !fl90::trunkHacc16() ||
             mg::WORLD != 1 || (C != 320 && !((LF_TOUTW16_384 & 2) && C == 384)) || tr || q0 != 0 ||
-            rows != (size_t)n * n || wRows != rows || kvPack || vBias16 || !fromTout16->pvOvf) {
+            rows != (size_t)n * n || wRows != rows ||
+#if LF_WIDE_KV16_PACK
+            (kvPack && !(pack16 && C == 320)) ||
+#else
+            kvPack ||
+#endif
+            vBias16 || !fromTout16->pvOvf) {
           if (fromTout16->flush) fromTout16->flush(STREAM);
         } else {
           p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w16, {(uint64_t)C, (uint64_t)NQ, 1},
@@ -2768,7 +2803,11 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
           p.tm_o = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, {(uint64_t)NQ, (uint64_t)n, (uint64_t)n},
                               {(uint64_t)NQ * 2, (uint64_t)n * NQ * 2}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
 #if LF_Q16_BYTES
-          if (q8s != 0.f) {
+          if (q8s != 0.f
+#if LF_WIDE_KV16_PACK
+              && !pack16
+#endif
+             ) {
             p.tm_vt = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, out, {(uint64_t)(2 * NQ), (uint64_t)n, (uint64_t)n},
                                  {(uint64_t)(2 * NQ), (uint64_t)n * 2 * NQ}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
           }
@@ -2790,8 +2829,15 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
           pt.Lp = fromTout16->Lp;
           pt.slabsOut = fromTout16->Kout / 64;
           pt.tilesRow = (n + 63) / 64;
+#if LF_WIDE_KV16_PACK
+          pt.totalTiles = (pack16 ? ((n + 3) & ~3) : n) * pt.tilesRow;
+#else
           pt.totalTiles = n * pt.tilesRow;
+#endif
           CK(launchF16ToutGinTU(C, tri90::smCount(), pt, STREAM));
+#if LF_WIDE_KV16_PACK
+          if (pack16) KV16_WRITTEN = true;
+#endif
           return true;
         }
       }
@@ -2820,6 +2866,9 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
         p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w16, {(uint64_t)C, (uint64_t)NQ, 1},
                             {(uint64_t)C * 2, (uint64_t)NQ * C * 2}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
         CK(launchF16RS128TU(C, true, tri90::smCount(), p, STREAM));
+#if LF_WIDE_KV16_PACK
+        if (pack16) KV16_WRITTEN = true;
+#endif
         return true;
       }
 #endif
@@ -2828,7 +2877,16 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
         p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w16, {(uint64_t)C, (uint64_t)NQ, 1},
                             {(uint64_t)C * 2, (uint64_t)NQ * C * 2}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
         CK(launchF16RS128TU(C, hacc, tri90::smCount(), p, STREAM));
+#if LF_WIDE_KV16_PACK && defined(LF_AF3_MAIN_TU)
+        if (pack16) KV16_WRITTEN = true;
+#endif
         return true;
+      }
+#endif
+#if LF_WIDE_KV16_PACK && defined(LF_AF3_MAIN_TU)
+      if (pack16) {
+        fprintf(stderr, "ginw90: 16-bit packed KV fell through without RS128 kernel (C=%d hacc=%d)\n", C, (int)hacc);
+        lfExit(1);
       }
 #endif
       // 32-bit sums: the warpgroups take 128-column blocks in turns. (512 channels under --approx too: ptxas runs the products of

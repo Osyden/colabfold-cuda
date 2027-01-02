@@ -18,6 +18,7 @@ static __device__ __forceinline__ uint32_t ex2h2(uint32_t x) {
 #include "flash90_kern.cuh"
 #include "flash90_long.h"
 #include "q16bytes.h"
+#include "wide_kv16_pack_flags.h"
 // 8-bit 4x4: a last block of 16 or 32 keys takes the form for 32, one of 48 or 64 that for 64 (V8T==2, and V8T==0 with --approx).
 #include "fl8_4x4_unified.h"
 #ifndef LF_FL16_LEAN
@@ -1381,7 +1382,11 @@ FL90_DEVI float2 e4x2fWord(uint32_t w, bool hi) {
 // loads are all in flight before its first store: p.out and p.gate8 may alias as far as the compiler knows, so
 // otherwise every load waits behind the previous store.
 struct GPre4x4 { uint2 w[2]; };
+#if LF_WIDE_KV16_PACK
+template <bool VSUB, int GATED, bool KV_PACK = false>
+#else
 template <bool VSUB, int GATED>
+#endif
 FL90_DEVI GPre4x4 gatePre4x4(const Params& p, int row0, int wg, int h, int qOff, int warp, int g, int tig) {
   GPre4x4 r{};
   if constexpr (GATED == 1 && LF_FL8_GPRE) {
@@ -1397,6 +1402,29 @@ FL90_DEVI GPre4x4 gatePre4x4(const Params& p, int row0, int wg, int h, int qOff,
     if (p.qBytes) {
       const bool live = row0 + wg < p.rows;
       const size_t W2 = (size_t)p.heads * 32;
+#if LF_WIDE_KV16_PACK
+      if constexpr (KV_PACK) {
+        const size_t gStride = p.pv8tPack ? (2 * W2) : (8 * W2);
+        const size_t gOff = p.pv8tPack ? W2 : (6 * W2);
+#pragma unroll
+        for (int side = 0; side < 2; ++side) {
+          const int i = qOff + warp * 16 + side * 8 + g;
+          r.w[side] = make_uint2(0u, 0u);
+          if (live && i < p.n) {
+            r.w[side] = *reinterpret_cast<const uint2*>(p.gate8 + ((size_t)(row0 + wg) * p.n + i) * gStride + gOff + h * 32 + tig * 8);
+          }
+        }
+      } else {
+#pragma unroll
+        for (int side = 0; side < 2; ++side) {
+          const int i = qOff + warp * 16 + side * 8 + g;
+          r.w[side] = make_uint2(0u, 0u);
+          if (live && i < p.n) {
+            r.w[side] = *reinterpret_cast<const uint2*>(p.gate8 + ((size_t)(row0 + wg) * p.n + i) * 8 * W2 + 6 * W2 + h * 32 + tig * 8);
+          }
+        }
+      }
+#else
 #pragma unroll
       for (int side = 0; side < 2; ++side) {
         const int i = qOff + warp * 16 + side * 8 + g;
@@ -1405,6 +1433,7 @@ FL90_DEVI GPre4x4 gatePre4x4(const Params& p, int row0, int wg, int h, int qOff,
           r.w[side] = *reinterpret_cast<const uint2*>(p.gate8 + ((size_t)(row0 + wg) * p.n + i) * 8 * W2 + 6 * W2 + h * 32 + tig * 8);
         }
       }
+#endif
     }
   }
   return r;
@@ -1434,9 +1463,17 @@ FL90_DEVI VCorr4x4 vcorrPre4x4(const Params& p, int h, int tig) {
   return r;
 }
 #if LF_BILINEAR_QK_D16
+#if LF_WIDE_KV16_PACK
+template <bool APPROX, bool VSUB = false, bool GATHER_E8 = false, int GATED = 0, bool PIN_OVF = false, bool HAS_GLUT = false, int DQK = 32, bool KV_PACK = false>   // (GATED: 1 e4m3 out and gates, 2 bf16 out and f16 gates)
+#else
 template <bool APPROX, bool VSUB = false, bool GATHER_E8 = false, int GATED = 0, bool PIN_OVF = false, bool HAS_GLUT = false, int DQK = 32>   // (GATED: 1 e4m3 out and gates, 2 bf16 out and f16 gates)
+#endif
+#else
+#if LF_WIDE_KV16_PACK
+template <bool APPROX, bool VSUB = false, bool GATHER_E8 = false, int GATED = 0, bool PIN_OVF = false, bool HAS_GLUT = false, bool KV_PACK = false>   // (GATED: 1 e4m3 out and gates, 2 bf16 out and f16 gates)
 #else
 template <bool APPROX, bool VSUB = false, bool GATHER_E8 = false, int GATED = 0, bool PIN_OVF = false, bool HAS_GLUT = false>   // (GATED: 1 e4m3 out and gates, 2 bf16 out and f16 gates)
+#endif
 #endif
 FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
                            int warp, int g, int tig, const PVAcc4x4& acc, uint32_t ovfMask, uint32_t ovfBitLo,
@@ -1532,7 +1569,17 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
           if (LF_FL16_GPRE && gp) {
             gw = gp->w[side];
           } else if (on) {
+#if LF_WIDE_KV16_PACK
+            if constexpr (KV_PACK) {
+              const size_t gStride = p.pv8tPack ? (2 * W2) : (8 * W2);
+              const size_t gOff = p.pv8tPack ? W2 : (6 * W2);
+              gw = *reinterpret_cast<const uint2*>(p.gate8 + ((size_t)(row0 + wg) * p.n + i) * gStride + gOff + h * 32 + tig * 8);
+            } else {
+              gw = *reinterpret_cast<const uint2*>(p.gate8 + ((size_t)(row0 + wg) * p.n + i) * 8 * W2 + 6 * W2 + h * 32 + tig * 8);
+            }
+#else
             gw = *reinterpret_cast<const uint2*>(p.gate8 + ((size_t)(row0 + wg) * p.n + i) * 8 * W2 + 6 * W2 + h * 32 + tig * 8);
+#endif
           }
           gw = lanes4x4(tig, gw.x, gw.y);
 #pragma unroll

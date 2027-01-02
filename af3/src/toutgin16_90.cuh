@@ -8,6 +8,7 @@
 #pragma once
 #include "h90_api.h"
 #include "toutw16_384.h"
+#include "wide_kv16_pack_flags.h"
 #include "kshard.h"
 
 #if LF_TOUTW16_GIN16
@@ -105,7 +106,11 @@ GW90_DEVI uint32_t tgGateAdd2H(uint32_t oldP, uint16_t t2Raw, uint32_t acc2) {
 }
 #endif
 
+#if LF_WIDE_KV16_PACK
+template <int C, bool CL2 = false, bool PACK16 = false>
+#else
 template <int C, bool CL2 = false>
+#endif
 __global__ void __launch_bounds__(NTHR, 1) ginw90F16ToutRowK(const __grid_constant__ ParamsTout16 pt)
 #if LF_OWN(0)
 {
@@ -153,7 +158,13 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16ToutRowK(const __grid_consta
     mbar_init(p2Done, 2);
     fence_barrier_init();
     prefetch_map(&pt.mprod); prefetch_map(&pt.mwOut);
-    prefetch_map(&p.tm_w); prefetch_map(&p.tm_o);
+    prefetch_map(&p.tm_w);
+#if LF_WIDE_KV16_PACK
+    if constexpr (PACK16) { prefetch_map(&p.tm_vt); }
+    else { prefetch_map(&p.tm_o); }
+#else
+    prefetch_map(&p.tm_o);
+#endif
     if (p.bias) { prefetch_map(&p.tm_o8); }
   }
   __syncthreads();
@@ -368,8 +379,14 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16ToutRowK(const __grid_consta
 
     // ---- Phase 1B: Pipelined 5/6-slot 16 KB W_out RS-WGMMA -> stmatrix into O_A ----
     const int rA_out = 16 * wiw + g, rB_out = rA_out + 8;
+#if LF_WIDE_KV16_PACK
+    const bool liveRowI = validTile && (!PACK16 || myI < p.n);
+    const bool okOutA = liveRowI && (myJ0 + rA_out < p.n);
+    const bool okOutB = liveRowI && (myJ0 + rB_out < p.n);
+#else
     const bool okOutA = validTile && (myJ0 + rA_out < p.n);
     const bool okOutB = validTile && (myJ0 + rB_out < p.n);
+#endif
     uint32_t pkOut[2] = {0u, 0u};
     int wi = 0;
 #pragma unroll
@@ -439,7 +456,11 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16ToutRowK(const __grid_consta
         for (int ri = 0; ri < 2; ++ri) {
           const int r = 2 * r2 + ri;
           const int rr = 16 * wiw + 4 * r + sg;
+#if LF_WIDE_KV16_PACK
+          const bool ok = liveRowI && (myJ0 + rr < p.n);
+#else
           const bool ok = validTile && (myJ0 + rr < p.n);
+#endif
           dp2[ri] = ok ? (reinterpret_cast<uint4*>(pt.pairOut + ((size_t)myI * (size_t)p.n + (size_t)(myJ0 + rr)) * C) + slane) : nullptr;
           const uint2* tp = ok ? (reinterpret_cast<const uint2*>(pt.t2Out + ((size_t)myI * (size_t)pt.Lp + (size_t)(myJ0 + rr)) * C) + slane) : nullptr;
 #pragma unroll
@@ -592,6 +613,20 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16ToutRowK(const __grid_consta
           continue;
         }
 #endif
+#if LF_WIDE_KV16_PACK
+        if constexpr (PACK16) {
+          const uint32_t sw64 = (uint32_t)((srowStg >> 1) & 3);
+#pragma unroll
+          for (int c2 = 0; c2 < 4; ++c2) {
+            uint32_t a0, b0, a1, b1;
+            getAB(2 * c2 + 0, a0, b0); getAB(2 * c2 + 1, a1, b1);
+            const uint32_t headOff = (uint32_t)(c2 >> 1) * 4096u;
+            const uint32_t gran = (uint32_t)(2 * (c2 & 1) + (m >> 1));
+            stsm_x4(sb_u + headOff + (uint32_t)srowStg * 64u + ((gran ^ sw64) << 4), a0, b0, a1, b1);
+          }
+          continue;
+        }
+#endif
 #pragma unroll
         for (int c2 = 0; c2 < 4; ++c2) {
           uint32_t a0, b0, a1, b1;
@@ -605,6 +640,40 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16ToutRowK(const __grid_consta
       if (elect) {
         uint8_t* sb0 = sStage + (cw * 2 + 0) * STG_BUF;
         uint8_t* sb1 = sStage + (cw * 2 + 1) * STG_BUF;
+#if LF_WIDE_KV16_PACK
+        if constexpr (PACK16) {
+          const int kt = myJ0 >> 6;
+          auto storeKvHalf = [&](uint8_t* sb, int col) __attribute__((always_inline)) {
+            const bool isV = col >= 2 * C;
+            const int hh = (col - (isV ? 2 * C : C)) >> 5;
+            const uint64_t gBase = (uint64_t)(p.kvPack
+                + (((size_t)(myI >> 2) * (size_t)pt.tilesRow + (size_t)kt) * (size_t)p.heads + (size_t)hh) * 32768u
+                + (uint32_t)(myI & 3) * 8192u + (isV ? 4096u : 0u));
+            const uint32_t sU = smem_u32(sb);
+            bulk_store(gBase,          sU,         4096u);
+            bulk_store(gBase + 32768u, sU + 4096u, 4096u);
+          };
+          if constexpr ((C & 127) != 0) {
+            const int c0 = colB, c1 = colB + 64;
+            const bool e0 = (c0 < C || c0 >= 3 * C);
+            const bool e1 = (c1 < C || c1 >= 3 * C);
+            if (e0) { if (myI < p.n) tma_store_3d(&p.tm_vt, sb0, c0 < C ? c0 : (c0 - 2 * C), myJ0, myI); }
+            else    { storeKvHalf(sb0, c0); }
+            if (e1) { if (myI < p.n) tma_store_3d(&p.tm_vt, sb1, c1 < C ? c1 : (c1 - 2 * C), myJ0, myI); }
+            else    { storeKvHalf(sb1, c1); }
+          } else if (asE4B) {
+            if (myI < p.n) {
+              const int c0 = colB < C ? colB : (colB - 2 * C);
+              tma_store_3d(&p.tm_vt, sb0, c0,      myJ0, myI);
+              tma_store_3d(&p.tm_vt, sb1, c0 + 64, myJ0, myI);
+            }
+          } else {
+            storeKvHalf(sb0, colB);
+            storeKvHalf(sb1, colB + 64);
+          }
+          tma_commit();
+        } else {
+#endif
 #if LF_Q16_BYTES
         if constexpr ((C & 127) != 0) {
           const int c0 = colB, c1 = colB + 64;
@@ -625,6 +694,9 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16ToutRowK(const __grid_consta
           tma_store_3d(&p.tm_o, sb1, colB + 64, myJ0, myI);
         }
         tma_commit();
+#if LF_WIDE_KV16_PACK
+        }
+#endif
       }
     };
 
@@ -664,7 +736,11 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16ToutRowK(const __grid_consta
       for (int k = 0; k < K16; ++k) rsFence4(a[k]);
       arriveCluster(wInEmpty + curS);
       constexpr float L2E = 1.4426950408889634f;
+#if LF_WIDE_KV16_PACK
+      if (liveRowI) {
+#else
       if (validTile) {
+#endif
 #pragma unroll
         for (int rr = 0; rr < 2; ++rr) {
           const int myJ = myJ0 + 16 * wiw + g + 8 * rr;
@@ -700,6 +776,41 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16ToutRowK(const __grid_consta
 ;
 #endif
 
+#if LF_WIDE_KV16_PACK
+template <int CC, bool CL2, bool PACK16 = false>
+static cudaError_t launchToutRowOne(int dev, int sms, const ParamsTout16& pt, cudaStream_t stream) {
+  constexpr size_t sm = (size_t)LayTG16<CC>::SMEM;
+  const int pairTiles = (pt.totalTiles + 1) / 2;
+  if constexpr (CL2) {
+    static LF_TLS int readyDev = -1;
+    if (readyDev != dev) {
+      cudaError_t e = cudaFuncSetAttribute((ginw90F16ToutRowK<CC, true, PACK16>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
+      if (e != cudaSuccess) return e;
+      readyDev = dev;
+    }
+    const int clTiles = (pairTiles + 1) / 2;
+    const unsigned grid = (unsigned)std::min(clTiles * 2, sms & ~1);
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(grid); cfg.blockDim = dim3(NTHR);
+    cfg.dynamicSmemBytes = sm; cfg.stream = stream;
+    cudaLaunchAttribute attr[1]{};
+    attr[0].id = cudaLaunchAttributeClusterDimension;
+    attr[0].val.clusterDim.x = 2; attr[0].val.clusterDim.y = 1; attr[0].val.clusterDim.z = 1;
+    cfg.attrs = attr; cfg.numAttrs = 1;
+    return cudaLaunchKernelEx(&cfg, (ginw90F16ToutRowK<CC, true, PACK16>), pt);
+  } else {
+    static LF_TLS int readyDev = -1;
+    if (readyDev != dev) {
+      cudaError_t e = cudaFuncSetAttribute((ginw90F16ToutRowK<CC, false, PACK16>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
+      if (e != cudaSuccess) return e;
+      readyDev = dev;
+    }
+    const unsigned grid = (unsigned)std::min(pairTiles, sms);
+    ginw90F16ToutRowK<CC, false, PACK16><<<grid, NTHR, sm, stream>>>(pt);
+    return cudaGetLastError();
+  }
+}
+#else
 template <int CC, bool CL2>
 static cudaError_t launchToutRowOne(int dev, int sms, const ParamsTout16& pt, cudaStream_t stream) {
   constexpr size_t sm = (size_t)LayTG16<CC>::SMEM;
@@ -733,6 +844,7 @@ static cudaError_t launchToutRowOne(int dev, int sms, const ParamsTout16& pt, cu
     return cudaGetLastError();
   }
 }
+#endif
 
 cudaError_t launchF16ToutGinTU(int C, int sms, const ParamsTout16& pt, cudaStream_t stream) {
   bool clOk = false;
@@ -742,6 +854,11 @@ cudaError_t launchF16ToutGinTU(int C, int sms, const ParamsTout16& pt, cudaStrea
   const int pairTiles = (pt.totalTiles + 1) / 2;
   const bool useCl2 = clOk && pairTiles >= 2;
   if (C == 320) {
+#if LF_WIDE_KV16_PACK
+    if (pt.g.kvPack != nullptr) {
+      return useCl2 ? launchToutRowOne<320, true, true>(dev, sms, pt, stream) : launchToutRowOne<320, false, true>(dev, sms, pt, stream);
+    }
+#endif
     return useCl2 ? launchToutRowOne<320, true>(dev, sms, pt, stream) : launchToutRowOne<320, false>(dev, sms, pt, stream);
   }
 #if (LF_TOUTW16_384 & 2)
