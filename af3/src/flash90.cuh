@@ -7,6 +7,7 @@
 #include "seer_meta.cuh"
 #include "flash90_sp_128.h"
 #include "q16bytes.h"
+#include "wide_kv16_pack_flags.h"
 #include "chai_gin256_flags.h"
 #include "hacc.h"
 #include "flash90_long.h"
@@ -3383,6 +3384,26 @@ inline void runGated16(const half* qkvg, const half* bias, int stride, void* out
     return;
   }
 #endif
+#if LF_WIDE_KV16_PACK
+  if (GATE_OUT.kvPack && qBytes && !sparseCall && p.approx && p.outSc >= 16.f && n >= LF_WIDE_KV16_PACK_MIN) {
+    const int kvT = (n + BK - 1) / BK;
+    const size_t rg4 = (rows + 3) / 4;
+    p.mk8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, GATE_OUT.kvPack,
+                    { 128, (uint64_t)kvT * (uint64_t)heads * 256u, (uint64_t)rg4 },
+                    { 128, (uint64_t)kvT * (uint64_t)heads * 32768u },
+                    { 128, 256, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE, l2);
+    p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, reinterpret_cast<const uint8_t*>(qkvg),
+                    { (uint64_t)(2 * W), (uint64_t)n, rows },
+                    { (uint64_t)(2 * W), (uint64_t)n * (uint64_t)(2 * W) },
+                    { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_32B, qL2);
+    p.pv8tPack = true;
+  } else {
+    if (GATE_OUT.kvPack) {
+      fprintf(stderr, "flash90: wide packed KV16 not consumed by runGated16 (qBytes=%d sparse=%d approx=%d outSc=%g n=%d)\n",
+              (int)qBytes, (int)sparseCall, (int)p.approx, p.outSc, n);
+      lfExit(1);
+    }
+#endif
   const cuuint64_t shape[] = {(uint64_t)W, (uint64_t)n, 4, rows}, pitch[] = {(uint64_t)4 * W * 2, (uint64_t)W * 2, (uint64_t)n * 4 * W * 2};
   const cuuint32_t box[] = {32, BK, 2, 4}, step[] = {1, 1, 1, 1};
   const CUresult rc = tc5a::encoder()(&p.mk8, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 4, const_cast<half*>(qkvg), shape, pitch, box, step,
@@ -3395,6 +3416,9 @@ inline void runGated16(const half* qkvg, const half* bias, int stride, void* out
     p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, { (uint64_t)4 * W, (uint64_t)n, rows }, { (uint64_t)4 * W * 2, (uint64_t)n * 4 * W * 2 },
                     { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_64B, qL2);
   }
+#if LF_WIDE_KV16_PACK
+  }
+#endif
   p.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads }, { (uint64_t)stride * 2, (uint64_t)n * stride * 2 },
                  { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, l2pEnum(n > 1024 || (sparseCall && (LF_FL_SEER_L2 & 1)) ? 0 : 3));
 #if LF_P2_BHINT16

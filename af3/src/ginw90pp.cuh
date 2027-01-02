@@ -393,10 +393,18 @@ GW90_DEVI void rsFence32(uint32_t (&d)[32]) {
 }
 #endif
 
+#if LF_WIDE_KV16_PACK
+#if LF_BILINEAR_QK_D16
+template <int C, bool HACC = true, bool CL2 = false, bool QK16 = false, bool PACK16 = false>
+#else
+template <int C, bool HACC = true, bool CL2 = false, bool PACK16 = false>
+#endif
+#else
 #if LF_BILINEAR_QK_D16
 template <int C, bool HACC = true, bool CL2 = false, bool QK16 = false>
 #else
 template <int C, bool HACC = true, bool CL2 = false>
+#endif
 #endif
 __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant__ Params p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -424,7 +432,13 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
   if (tid == 0) {
     for (int s = 0; s < NSLOT; ++s) { mbar_init(full + s, 1); mbar_init(empty + s, CL2 ? 4 : 2); }
     fence_barrier_init();
-    prefetch_map(&p.tm_w); prefetch_map(&p.tm_o);
+    prefetch_map(&p.tm_w);
+#if LF_WIDE_KV16_PACK
+    if constexpr (PACK16) { prefetch_map(&p.tm_vt); }
+    else { prefetch_map(&p.tm_o); }
+#else
+    prefetch_map(&p.tm_o);
+#endif
     if (p.bias) { prefetch_map(&p.tm_o8); }
   }
   __syncthreads();
@@ -448,7 +462,11 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
 #endif
       for (int t = 0; t < nIter; ++t) {
         const size_t rt0 = CL2 ? ((size_t)(clId + t * clStride) * 2u) : (size_t)(clId + t * clStride);
+#if LF_WIDE_KV16_PACK
+        const bool needW = PACK16 ? true : (rt0 * BM < p.wRows);
+#else
         const bool needW = rt0 * BM < p.wRows;
+#endif
         int s; uint32_t cyc;
         nextSlot(s, cyc);
         if (cyc > 0) mbar_wait(empty + s, (cyc - 1u) & 1u);
@@ -501,6 +519,17 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
       if constexpr (CL2) mbarArriveRemoteH(empty + s, peer);
     }
   };
+#if LF_WIDE_KV16_PACK
+  auto tilePack = [&](int rtIn) __attribute__((always_inline)) -> uint32_t {
+    uint32_t rt_ = (uint32_t)rtIn;
+    asm volatile("" : "+r"(rt_));
+    const uint32_t blk = rt_ >> 1;
+    const uint32_t rGrp = __umulhi(blk << 1, p.pr0);
+    const uint32_t kt_ = blk - rGrp * p.prHi;
+    const uint32_t myI = (rGrp << 2) + ((rt_ & 1u) << 1) + (uint32_t)cw;
+    return (myI << 16) | kt_;
+  };
+#endif
 #if LF_GIN256_HACC_ANY
   int cSlot = 0; uint32_t cCyc = 0;
   auto nextCSlot = [&](int& s, uint32_t& cyc) {
@@ -511,6 +540,27 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
   constexpr bool pf256 = (C == 256 && HACC && !CL2);
   [[maybe_unused]] uint4 rawPf[4][KC];
   auto loadTileRaw = [&](int ti, uint4 (&dst)[4][KC]) {
+#if LF_WIDE_KV16_PACK
+    if constexpr (PACK16) {
+      const uint32_t pij = tilePack(ti);
+      const int tI = (int)(pij >> 16);
+      const int tJ0 = (int)((pij & 0xffffu) << 6);
+      const bool iOk = (tI < p.n);
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        const int pos = tJ0 + 16 * wiw + 4 * r + sg;
+        const bool ok = iOk && (pos < p.n);
+        const size_t src = p.tr ? ((size_t)pos * (size_t)n + (size_t)tI)
+                                : ((size_t)tI * (size_t)n + (size_t)pos);
+        const __nv_bfloat16* rp = p.pair + src * C;
+#pragma unroll
+        for (int sl = 0; sl < KC; ++sl) {
+          dst[r][sl] = ok ? __ldg(reinterpret_cast<const uint4*>(rp + sl * 64 + (slane << 3))) : make_uint4(0u, 0u, 0u, 0u);
+        }
+      }
+      return;
+    }
+#endif
     const size_t rti0 = CL2 ? ((size_t)(clId + ti * clStride) * 2u) : (size_t)(clId + ti * clStride);
     const size_t rti = CL2 ? (rti0 + (size_t)rank) : rti0;
     const size_t base = rti * BM + 64 * cw + 16 * wiw;
@@ -528,18 +578,41 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
     }
   };
   if constexpr (pf256) {
+#if LF_WIDE_KV16_PACK
+    if constexpr (PACK16) {
+      if ((int)blockIdx.x < p.tiles) loadTileRaw((int)blockIdx.x, rawPf);
+    } else {
+      if (nIter > 0) loadTileRaw(0, rawPf);
+    }
+#else
     if (nIter > 0) loadTileRaw(0, rawPf);
+#endif
   }
 #else
   uint32_t seq = 0;
 #endif
+#if LF_WIDE_KV16_PACK
+  for (int t = PACK16 ? (int)blockIdx.x : 0;
+       t < (PACK16 ? p.tiles : nIter);
+       t += (PACK16 ? (int)gridDim.x : 1)) {
+#else
   for (int t = 0; t < nIter; ++t) {
+#endif
+#if LF_WIDE_KV16_PACK
+    const size_t rt0 = PACK16 ? 0u : (CL2 ? ((size_t)(clId + t * clStride) * 2u) : (size_t)(clId + t * clStride));
+    const size_t rt = PACK16 ? 0u : (CL2 ? (rt0 + (size_t)rank) : rt0);
+    const size_t row0 = PACK16 ? 0u : (rt * BM);
+    const size_t wg0 = PACK16 ? 0u : (row0 + 64 * cw);
+    const bool needW = PACK16 ? true : (rt0 * BM < p.wRows);
+    const bool writeW = PACK16 ? true : (wg0 < p.wRows);
+#else
     const size_t rt0 = CL2 ? ((size_t)(clId + t * clStride) * 2u) : (size_t)(clId + t * clStride);
     const size_t rt = CL2 ? (rt0 + (size_t)rank) : rt0;
     const size_t row0 = rt * BM;
     const size_t wg0 = row0 + 64 * cw;
     const bool needW = rt0 * BM < p.wRows;
     const bool writeW = wg0 < p.wRows;
+#endif
 
 #if LF_GIN256_HACC_ANY
     int s0First; uint32_t cyc0;
@@ -559,6 +632,27 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
       const uint4 (&rawAll)[4][KC] = pf256 ? rawPf : rawLocal;
 #else
       uint4 rawAll[4][KC];
+#if LF_WIDE_KV16_PACK
+      if constexpr (PACK16) {
+        const uint32_t lnPij = tilePack(t);
+        const int lnI = (int)(lnPij >> 16);
+        const int lnJ0 = (int)((lnPij & 0xffffu) << 6);
+        const bool iOk = (lnI < p.n);
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+          const int pos = lnJ0 + 16 * wiw + 4 * r + sg;
+          const bool ok = iOk && (pos < p.n);
+          const size_t src = p.tr ? ((size_t)pos * (size_t)n + (size_t)lnI)
+                                  : ((size_t)lnI * (size_t)n + (size_t)pos);
+          const __nv_bfloat16* rp = p.pair + src * C;
+#pragma unroll
+          for (int sl = 0; sl < KC; ++sl) {
+            rawAll[r][sl] = ok ? __ldg(reinterpret_cast<const uint4*>(rp + sl * 64 + (slane << 3))) : make_uint4(0u, 0u, 0u, 0u);
+          }
+        }
+      } else
+#endif
+      {
       const size_t base = wg0 + 16 * wiw;
 #pragma unroll
       for (int r = 0; r < 4; ++r) {
@@ -571,6 +665,7 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
         for (int sl = 0; sl < KC; ++sl) {
           rawAll[r][sl] = ok ? __ldg(reinterpret_cast<const uint4*>(rp + sl * 64 + (slane << 3))) : make_uint4(0u, 0u, 0u, 0u);
         }
+      }
       }
 #endif
 #pragma unroll
@@ -613,6 +708,27 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
         }
       }
     }
+#if LF_WIDE_KV16_PACK
+    if constexpr (PACK16) {
+      const uint32_t zPij = tilePack(t);
+      const int zI = (int)(zPij >> 16), zJ0 = (int)((zPij & 0xffffu) << 6);
+      if (zI >= p.n || zJ0 + 64 > p.n) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+          if (zI >= p.n || zJ0 + 16 * wiw + 4 * r + sg >= p.n) {
+            const uint32_t trow = (uint32_t)(64 * cw + 16 * wiw + 4 * r + sg);
+            const uint32_t off = swz128(trow, (uint32_t)(slane << 4));
+#pragma unroll
+            for (int sl = 0; sl < KC; ++sl) {
+              asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};\n"
+                           :: "r"(s0U + (uint32_t)sl * 16384u + off),
+                              "r"(0u), "r"(0u), "r"(0u), "r"(0u) : "memory");
+            }
+          }
+        }
+      }
+    }
+#endif
     named_bar_sync(bar, 128);
     uint32_t a[K16][4];
     {
@@ -637,7 +753,11 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
 #endif
       if (!writeW) return;
       const int mtx = lane >> 3, srow = 16 * wiw + (lane & 7) + 8 * (mtx & 1);
+#if LF_WIDE_KV16_PACK
+      const uint32_t sw = PACK16 ? (uint32_t)((srow >> 1) & 3) : (uint32_t)(srow & 7);
+#else
       const uint32_t sw = (uint32_t)(srow & 7);
+#endif
       named_bar_sync(bar, 128);
       const int colB = 128 * b;
 #if LF_GINW16_RS_OPT
@@ -751,6 +871,19 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
           continue;
         }
 #endif
+#if LF_WIDE_KV16_PACK
+        if constexpr (PACK16) {
+#pragma unroll
+          for (int c2 = 0; c2 < 4; ++c2) {
+            uint32_t a0, b0, a1, b1;
+            getAB(2 * c2 + 0, a0, b0); getAB(2 * c2 + 1, a1, b1);
+            const uint32_t headOff = (uint32_t)(c2 >> 1) * 4096u;
+            const uint32_t gran = (uint32_t)(2 * (c2 & 1) + (mtx >> 1));
+            stsm_x4(sb_u + headOff + (uint32_t)srow * 64u + ((gran ^ sw) << 4), a0, b0, a1, b1);
+          }
+          continue;
+        }
+#endif
 #pragma unroll
         for (int c2 = 0; c2 < 4; ++c2) {
           uint32_t a0, b0, a1, b1;
@@ -764,6 +897,48 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
       if (elect) {
         uint8_t* sb0 = sStage + (cw * 2 + 0) * STG_BUF;
         uint8_t* sb1 = sStage + (cw * 2 + 1) * STG_BUF;
+#if LF_WIDE_KV16_PACK
+        if constexpr (PACK16) {
+          const uint32_t ePij = tilePack(t);
+          const int eI = (int)(ePij >> 16);
+          const int kt = (int)(ePij & 0xffffu);
+          const int eJ0 = kt << 6;
+          const uint32_t blkOff = ((uint32_t)(eI >> 2) * p.prHi + (uint32_t)kt) * (uint32_t)p.heads;
+          auto storeKvHeads = [&](uint8_t* sb, int col, int nHeads) __attribute__((always_inline)) {
+            const bool isV = col >= 2 * C;
+            const uint32_t hh = (uint32_t)((col - (isV ? 2 * C : C)) >> 5);
+            const uint64_t gBase = (uint64_t)(p.kvPack
+                + (size_t)(blkOff + hh) * 32768u
+                + (uint32_t)(eI & 3) * 8192u + (isV ? 4096u : 0u));
+            const uint32_t sU = smem_u32(sb);
+            for (int hi = 0; hi < nHeads; ++hi) {
+              bulk_store(gBase + (uint64_t)hi * 32768u, sU + (uint32_t)hi * 4096u, 4096u);
+            }
+          };
+          if constexpr ((C & 127) != 0) {
+            const int c0 = colB, c1 = colB + 64;
+            const bool e0 = (c0 < C || c0 >= 3 * C);
+            const bool e1 = (c1 < C || c1 >= 3 * C);
+            if (e0) { if (eI < p.n) tma_store_3d(&p.tm_vt, sb0, c0 < C ? c0 : (c0 - 2 * C), eJ0, eI); }
+            else    { storeKvHeads(sb0, c0, 2); }
+            if (e1) { if (eI < p.n) tma_store_3d(&p.tm_vt, sb1, c1 < C ? c1 : (c1 - 2 * C), eJ0, eI); }
+            else    { storeKvHeads(sb1, c1, 2); }
+          } else if (asE4B) {
+            if (eI < p.n) {
+#if LF_GINW16_RS_OPT
+              const int c0 = (part < 0 ? colB < C : part == 0) ? colB : (colB - 2 * C);
+#else
+              const int c0 = colB < C ? colB : (colB - 2 * C);
+#endif
+              tma_store_3d(&p.tm_vt, sb0, c0,      eJ0, eI);
+              tma_store_3d(&p.tm_vt, sb1, c0 + 64, eJ0, eI);
+            }
+          } else {
+            storeKvHeads(sb0, colB, 4);
+          }
+          tma_commit();
+        } else {
+#endif
 #if LF_Q16_BYTES
 #if LF_BILINEAR_QK_D16
         if constexpr (!QK16 && (C & 127) != 0) {
@@ -800,6 +975,9 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
 #endif
         }
         tma_commit();
+#if LF_WIDE_KV16_PACK
+        }
+#endif
       }
     };
 
@@ -953,7 +1131,12 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
         for (int b = 0; b < firstGate; ++b) runBlock(b, std::integral_constant<int, 0>{});
 #if LF_GIN256_HACC_ANY
         if constexpr (pf256) {
+#if LF_WIDE_KV16_PACK
+          const int tNxt = t + (PACK16 ? (int)gridDim.x : 1);
+          if (tNxt < (PACK16 ? p.tiles : nIter)) loadTileRaw(tNxt, rawPf);
+#else
           if (t + 1 < nIter) loadTileRaw(t + 1, rawPf);
+#endif
         }
 #endif
 #pragma unroll 1
@@ -963,7 +1146,12 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
         for (int b = 0; b < NB; ++b) runBlock(b, std::integral_constant<int, -1>{});
 #if LF_GIN256_HACC_ANY
         if constexpr (pf256) {
+#if LF_WIDE_KV16_PACK
+          const int tNxt = t + (PACK16 ? (int)gridDim.x : 1);
+          if (tNxt < (PACK16 ? p.tiles : nIter)) loadTileRaw(tNxt, rawPf);
+#else
           if (t + 1 < nIter) loadTileRaw(t + 1, rawPf);
+#endif
         }
 #endif
       }
@@ -971,16 +1159,34 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
       }
 #if LF_GIN256_HACC_ANY
       if constexpr (pf256) {
+#if LF_WIDE_KV16_PACK
+        const int tNxt = t + (PACK16 ? (int)gridDim.x : 1);
+        if (tNxt < (PACK16 ? p.tiles : nIter)) loadTileRaw(tNxt, rawPf);
+#else
         if (t + 1 < nIter) loadTileRaw(t + 1, rawPf);
+#endif
       }
 #endif
 #endif
 #if LF_GIN256_HACC_ANY
       if constexpr (C == 256 && HACC) {
         if (writeW) {
-          const size_t rBase = wg0 + 16 * wiw + g;
-          const bool live0 = rBase < p.wRows, live1 = (rBase + 8) < p.wRows;
-          tr90::reportWidePeak(ovfPk, live0, live1, p.pvOvf);
+#if LF_WIDE_KV16_PACK
+          if constexpr (PACK16) {
+            const uint32_t pkPij = tilePack(t);
+            const int pkI = (int)(pkPij >> 16);
+            const int pkJ0 = (int)((pkPij & 0xffffu) << 6);
+            const int rBase = pkJ0 + 16 * wiw + g;
+            const bool live0 = (pkI < p.n) && (rBase < p.n);
+            const bool live1 = (pkI < p.n) && (rBase + 8 < p.n);
+            tr90::reportWidePeak(ovfPk, live0, live1, p.pvOvf);
+          } else
+#endif
+          {
+            const size_t rBase = wg0 + 16 * wiw + g;
+            const bool live0 = rBase < p.wRows, live1 = (rBase + 8) < p.wRows;
+            tr90::reportWidePeak(ovfPk, live0, live1, p.pvOvf);
+          }
         }
       }
 #endif
@@ -1012,11 +1218,32 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
       for (int k = 0; k < K16; ++k) rsFence4(a[k]);
       arriveEmpty(s);
       constexpr float L2E = 1.4426950408889634f;
+#if LF_WIDE_KV16_PACK
+      const uint32_t bPij = PACK16 ? tilePack(t) : 0u;
+      const int bI = PACK16 ? (int)(bPij >> 16) : 0;
+      const int bJ0 = PACK16 ? (int)((bPij & 0xffffu) << 6) : 0;
+#endif
 #pragma unroll
       for (int rr = 0; rr < 2; ++rr) {
+#if LF_WIDE_KV16_PACK
+        unsigned qa, qb_;
+        if constexpr (PACK16) {
+          const int pos = bJ0 + 16 * wiw + g + 8 * rr;
+          if (bI >= p.n || pos >= p.n) { continue; }
+          qa = (unsigned)bI;
+          qb_ = (unsigned)pos;
+        } else {
+          const size_t row = wg0 + 16 * wiw + g + 8 * rr;
+          if (row >= p.rows) { continue; }
+          const unsigned Q = (unsigned)(p.q0 + row);
+          qa = Q / n;
+          qb_ = Q - qa * n;
+        }
+#else
         const size_t row = wg0 + 16 * wiw + g + 8 * rr;
         if (row >= p.rows) { continue; }
         const unsigned Q = (unsigned)(p.q0 + row), qa = Q / n, qb_ = Q - qa * n;
+#endif
         const unsigned a_ = p.tr ? qb_ : qa, b_ = p.tr ? qa : qb_;
         const size_t i = p.swap ? b_ : a_, jj = p.swap ? a_ : b_;
 #pragma unroll
@@ -1057,6 +1284,16 @@ static cudaError_t clusterLaunchOk(bool& ok, int& dev) {
   return cudaSuccess;
 }
 
+#if LF_WIDE_KV16_PACK
+template <int CC, bool HACC, bool CL2, bool QK16 = false, bool PACK16 = false>
+static cudaError_t launchRS128One(int dev, int sms, const Params& p, cudaStream_t stream) {
+  constexpr size_t sm = (size_t)LayRSH<CC>::SMEM;
+#if LF_BILINEAR_QK_D16
+  auto kernel = ginw90F16RS128K<CC, HACC, CL2, QK16, PACK16>;
+#else
+  auto kernel = ginw90F16RS128K<CC, HACC, CL2, PACK16>;
+#endif
+#else
 template <int CC, bool HACC, bool CL2, bool QK16 = false>
 static cudaError_t launchRS128One(int dev, int sms, const Params& p, cudaStream_t stream) {
   constexpr size_t sm = (size_t)LayRSH<CC>::SMEM;
@@ -1064,6 +1301,7 @@ static cudaError_t launchRS128One(int dev, int sms, const Params& p, cudaStream_
   auto kernel = ginw90F16RS128K<CC, HACC, CL2, QK16>;
 #else
   auto kernel = ginw90F16RS128K<CC, HACC, CL2>;
+#endif
 #endif
   if constexpr (CL2) {
     static LF_TLS int readyDev = -1;
@@ -1116,6 +1354,26 @@ cudaError_t launchF16RS128TU_QK16(int C, bool hacc, int sms, const Params& p, cu
 }
 #endif
 cudaError_t launchF16RS128TU(int C, bool hacc, int sms, const Params& p, cudaStream_t stream) {
+#if LF_WIDE_KV16_PACK
+  if (p.kvPack != nullptr) {
+    if (!hacc) {
+      fprintf(stderr, "ginw90::launchF16RS128TU: packed KV16 requires HACC (C=%d)\n", C);
+      return cudaErrorInvalidValue;
+    }
+    int dev = -1;
+    cudaError_t e = cudaGetDevice(&dev);
+    if (e != cudaSuccess) return e;
+#if LF_GIN256_HACC_ANY
+    if (C == 256) return launchRS128One<256, true, false, false, true>(dev, sms, p, stream);
+#endif
+#if LF_GINW16_RS320 && LF_GINW16_RS320_HACC
+    if (C == 320) return launchRS128One<320, true, false, false, true>(dev, sms, p, stream);
+#endif
+    if (C == 384) return launchRS128One<384, true, false, false, true>(dev, sms, p, stream);
+    fprintf(stderr, "ginw90::launchF16RS128TU: unsupported packed KV16 width C=%d\n", C);
+    return cudaErrorInvalidValue;
+  }
+#endif
 #if LF_GIN256_HACC_ANY
   if (C == 256 && hacc) {
     int dev = -1;

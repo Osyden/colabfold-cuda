@@ -94,6 +94,11 @@ namespace fl90 {
 #else
 #define FL16_DQK_ARG
 #endif
+#if LF_WIDE_KV16_PACK
+#define FL16_KVPK_ARG , (GATED && QWG && !SPARSE)
+#else
+#define FL16_KVPK_ARG
+#endif
 
 #if LF_BILINEAR_QK_D16
 template <bool IS_P8, bool APPROX, bool GATED, int DQK = 32>
@@ -680,7 +685,15 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
                 tma3(dst, &p.mk8, full + s, h * DQK, t * BK, rBase);
                 tma3(dst + V_OFF_B, &p.mg, full + s, h * D, t * BK, rBase);
               } else if (p.pv8tPack) {
+#if LF_WIDE_KV16_PACK
+                if constexpr (GATED && QWG && !SPARSE) {
+                  tma3(dst, &p.mk8, full + s, 0, (t * heads + h) * 256, rBase >> 2);
+                } else {
+                  tma3(dst, &p.mk8, full + s, 0, (t * 4 + h) * 256, rBase >> 2);
+                }
+#else
                 tma3(dst, &p.mk8, full + s, 0, (t * 4 + h) * 256, rBase >> 2);
+#endif
               } else {
                 asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes "
                              "[%0], [%1, {%3, %4, %5, %6}], [%2];\n"
@@ -807,7 +820,15 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
               tma3(dst, &p.mk8, full + s, h * DQK, t * BK, rBase);
               tma3(dst + V_OFF_B, &p.mg, full + s, h * D, t * BK, rBase);
             } else if (p.pv8tPack) {
+#if LF_WIDE_KV16_PACK
+              if constexpr (GATED && QWG && !SPARSE) {
+                tma3(dst, &p.mk8, full + s, 0, (t * heads + h) * 256, rBase >> 2);
+              } else {
+                tma3(dst, &p.mk8, full + s, 0, (t * 4 + h) * 256, rBase >> 2);
+              }
+#else
               tma3(dst, &p.mk8, full + s, 0, (t * 4 + h) * 256, rBase >> 2);
+#endif
             } else {
               asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes "
                            "[%0], [%1, {%3, %4, %5, %6}], [%2];\n"
@@ -1235,12 +1256,12 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         STEP3_16_BS(tiles - 2, false, 64, false, true, LAST_W, true); ++u;
         STEP3_16_BS(tiles - 1, false, LAST_W, true, false, LAST_W, true); ++u;
 #undef STEP3_16_BS
-        const GPre4x4 gpre0_0 = gatePre4x4<APPROX, GATED ? 2 : 0>(p, row0, rA0,     h, q0 + tqA * BQ, warp, g, tig);
-        const GPre4x4 gpre0_1 = gatePre4x4<APPROX, GATED ? 2 : 0>(p, row0, rA0 + 1, h, q0 + tqA * BQ, warp, g, tig);
-        const GPre4x4 gpre0_2 = gatePre4x4<APPROX, GATED ? 2 : 0>(p, row0, wgU,     h, q0 + BQ,       warp, g, tig);
-        writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT FL16_DQK_ARG>(p, row0, rA0,     h, q0 + tqA * BQ, warp, g, tig, a0, ovfMask, 1u, gateLut, &gpre0_0);
-        writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT FL16_DQK_ARG>(p, row0, rA0 + 1, h, q0 + tqA * BQ, warp, g, tig, a1, ovfMask, 4u, gateLut, &gpre0_1);
-        writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, (LF_FL16_4X4_OPT != 0), HAS_GATE_LUT FL16_DQK_ARG>(p, row0, wgU,     h, q0 + BQ,       warp, g, tig, a2, ovfMask, 16u, gateLut, &gpre0_2);
+        const GPre4x4 gpre0_0 = gatePre4x4<APPROX, GATED ? 2 : 0 FL16_KVPK_ARG>(p, row0, rA0,     h, q0 + tqA * BQ, warp, g, tig);
+        const GPre4x4 gpre0_1 = gatePre4x4<APPROX, GATED ? 2 : 0 FL16_KVPK_ARG>(p, row0, rA0 + 1, h, q0 + tqA * BQ, warp, g, tig);
+        const GPre4x4 gpre0_2 = gatePre4x4<APPROX, GATED ? 2 : 0 FL16_KVPK_ARG>(p, row0, wgU,     h, q0 + BQ,       warp, g, tig);
+        writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT FL16_DQK_ARG FL16_KVPK_ARG>(p, row0, rA0,     h, q0 + tqA * BQ, warp, g, tig, a0, ovfMask, 1u, gateLut, &gpre0_0);
+        writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT FL16_DQK_ARG FL16_KVPK_ARG>(p, row0, rA0 + 1, h, q0 + tqA * BQ, warp, g, tig, a1, ovfMask, 4u, gateLut, &gpre0_1);
+        writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, (LF_FL16_4X4_OPT != 0), HAS_GATE_LUT FL16_DQK_ARG FL16_KVPK_ARG>(p, row0, wgU,     h, q0 + BQ,       warp, g, tig, a2, ovfMask, 16u, gateLut, &gpre0_2);
       } else {
       const uint32_t q0Addr = __shfl_sync(~0u, smBase + q0Off, 0);
       const uint32_t q1Addr = q0Addr + Q_TILE, q2Addr = q0Addr + 2u * Q_TILE;
@@ -1293,12 +1314,12 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       STEP3_16(tiles - 2, false, 64, false, true, LAST_W, true); ++u;
       STEP3_16(tiles - 1, false, LAST_W, true, false, LAST_W, true); ++u;
 #undef STEP3_16
-      const GPre4x4 gpre1_0 = gatePre4x4<APPROX, GATED ? 2 : 0>(p, row0, wg, h, q0, warp, g, tig);
-      const GPre4x4 gpre1_1 = gatePre4x4<APPROX, GATED ? 2 : 0>(p, row0, wg, h, q0 + BQ, warp, g, tig);
-      const GPre4x4 gpre1_2 = gatePre4x4<APPROX, GATED ? 2 : 0>(p, row0, wg, h, q0 + 2 * BQ, warp, g, tig);
-      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT FL16_DQK_ARG>(p, row0, wg, h, q0, warp, g, tig, a0, ovfMask, 1u, gateLut, &gpre1_0);
-      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT FL16_DQK_ARG>(p, row0, wg, h, q0 + BQ, warp, g, tig, a1, ovfMask, 4u, gateLut, &gpre1_1);
-      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT FL16_DQK_ARG>(p, row0, wg, h, q0 + 2 * BQ, warp, g, tig, a2, ovfMask, 16u, gateLut, &gpre1_2);
+      const GPre4x4 gpre1_0 = gatePre4x4<APPROX, GATED ? 2 : 0 FL16_KVPK_ARG>(p, row0, wg, h, q0, warp, g, tig);
+      const GPre4x4 gpre1_1 = gatePre4x4<APPROX, GATED ? 2 : 0 FL16_KVPK_ARG>(p, row0, wg, h, q0 + BQ, warp, g, tig);
+      const GPre4x4 gpre1_2 = gatePre4x4<APPROX, GATED ? 2 : 0 FL16_KVPK_ARG>(p, row0, wg, h, q0 + 2 * BQ, warp, g, tig);
+      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT FL16_DQK_ARG FL16_KVPK_ARG>(p, row0, wg, h, q0, warp, g, tig, a0, ovfMask, 1u, gateLut, &gpre1_0);
+      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT FL16_DQK_ARG FL16_KVPK_ARG>(p, row0, wg, h, q0 + BQ, warp, g, tig, a1, ovfMask, 4u, gateLut, &gpre1_1);
+      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT FL16_DQK_ARG FL16_KVPK_ARG>(p, row0, wg, h, q0 + 2 * BQ, warp, g, tig, a2, ovfMask, 16u, gateLut, &gpre1_2);
       }
     } else if constexpr (QWG) {
       const int wgU = __shfl_sync(~0u, wg, 0);
@@ -1543,14 +1564,14 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 #undef STEP4_16_QWG
       const int outRow0 = row0 + ((PAIR8 && isPair && wgU >= 2) ? 4 : 0);
       const int qOff = q0 + bSlot * BQ;
-      const GPre4x4 gpre2_0 = gatePre4x4<APPROX, GATED ? 2 : 0>(p, outRow0, 0, h, qOff, warp, g, tig);
-      const GPre4x4 gpre2_1 = gatePre4x4<APPROX, GATED ? 2 : 0>(p, outRow0, 1, h, qOff, warp, g, tig);
-      const GPre4x4 gpre2_2 = gatePre4x4<APPROX, GATED ? 2 : 0>(p, outRow0, 2, h, qOff, warp, g, tig);
-      const GPre4x4 gpre2_3 = gatePre4x4<APPROX, GATED ? 2 : 0>(p, outRow0, 3, h, qOff, warp, g, tig);
-      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT FL16_DQK_ARG>(p, outRow0, 0, h, qOff, warp, g, tig, a0, ovfMask, 1u, gateLut, &gpre2_0);
-      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT FL16_DQK_ARG>(p, outRow0, 1, h, qOff, warp, g, tig, a1, ovfMask, 4u, gateLut, &gpre2_1);
-      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT FL16_DQK_ARG>(p, outRow0, 2, h, qOff, warp, g, tig, a2, ovfMask, 16u, gateLut, &gpre2_2);
-      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, (LF_FL16_4X4_OPT != 0), HAS_GATE_LUT FL16_DQK_ARG>(p, outRow0, 3, h, qOff, warp, g, tig, a3, ovfMask, 64u, gateLut, &gpre2_3);
+      const GPre4x4 gpre2_0 = gatePre4x4<APPROX, GATED ? 2 : 0 FL16_KVPK_ARG>(p, outRow0, 0, h, qOff, warp, g, tig);
+      const GPre4x4 gpre2_1 = gatePre4x4<APPROX, GATED ? 2 : 0 FL16_KVPK_ARG>(p, outRow0, 1, h, qOff, warp, g, tig);
+      const GPre4x4 gpre2_2 = gatePre4x4<APPROX, GATED ? 2 : 0 FL16_KVPK_ARG>(p, outRow0, 2, h, qOff, warp, g, tig);
+      const GPre4x4 gpre2_3 = gatePre4x4<APPROX, GATED ? 2 : 0 FL16_KVPK_ARG>(p, outRow0, 3, h, qOff, warp, g, tig);
+      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT FL16_DQK_ARG FL16_KVPK_ARG>(p, outRow0, 0, h, qOff, warp, g, tig, a0, ovfMask, 1u, gateLut, &gpre2_0);
+      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT FL16_DQK_ARG FL16_KVPK_ARG>(p, outRow0, 1, h, qOff, warp, g, tig, a1, ovfMask, 4u, gateLut, &gpre2_1);
+      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT FL16_DQK_ARG FL16_KVPK_ARG>(p, outRow0, 2, h, qOff, warp, g, tig, a2, ovfMask, 16u, gateLut, &gpre2_2);
+      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, (LF_FL16_4X4_OPT != 0), HAS_GATE_LUT FL16_DQK_ARG FL16_KVPK_ARG>(p, outRow0, 3, h, qOff, warp, g, tig, a3, ovfMask, 64u, gateLut, &gpre2_3);
     } else {
       const uint32_t q0Addr = __shfl_sync(~0u, smBase + q0Off, 0);
       const uint32_t q1Addr = q0Addr + Q_TILE, q2Addr = q0Addr + 2u * Q_TILE, q3Addr = q0Addr + 3u * Q_TILE;
@@ -1616,14 +1637,14 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       const int rowB = (PAIR8 && isPair) ? (row0 + 4) : row0;
       const int q2Out = (PAIR8 && isPair) ? q0 : (q0 + 2 * BQ);
       const int q3Out = (PAIR8 && isPair) ? (q0 + BQ) : (q0 + 3 * BQ);
-      const GPre4x4 gpre3_0 = gatePre4x4<APPROX, GATED ? 2 : 0>(p, row0, wg, h, q0, warp, g, tig);
-      const GPre4x4 gpre3_1 = gatePre4x4<APPROX, GATED ? 2 : 0>(p, row0, wg, h, q0 + BQ, warp, g, tig);
-      const GPre4x4 gpre3_2 = gatePre4x4<APPROX, GATED ? 2 : 0>(p, rowB, wg, h, q2Out, warp, g, tig);
-      const GPre4x4 gpre3_3 = gatePre4x4<APPROX, GATED ? 2 : 0>(p, rowB, wg, h, q3Out, warp, g, tig);
-      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT FL16_DQK_ARG>(p, row0, wg, h, q0, warp, g, tig, a0, ovfMask, 1u, gateLut, &gpre3_0);
-      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT FL16_DQK_ARG>(p, row0, wg, h, q0 + BQ, warp, g, tig, a1, ovfMask, 4u, gateLut, &gpre3_1);
-      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT FL16_DQK_ARG>(p, rowB, wg, h, q2Out, warp, g, tig, a2, ovfMask, 16u, gateLut, &gpre3_2);
-      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT FL16_DQK_ARG>(p, rowB, wg, h, q3Out, warp, g, tig, a3, ovfMask, 64u, gateLut, &gpre3_3);
+      const GPre4x4 gpre3_0 = gatePre4x4<APPROX, GATED ? 2 : 0 FL16_KVPK_ARG>(p, row0, wg, h, q0, warp, g, tig);
+      const GPre4x4 gpre3_1 = gatePre4x4<APPROX, GATED ? 2 : 0 FL16_KVPK_ARG>(p, row0, wg, h, q0 + BQ, warp, g, tig);
+      const GPre4x4 gpre3_2 = gatePre4x4<APPROX, GATED ? 2 : 0 FL16_KVPK_ARG>(p, rowB, wg, h, q2Out, warp, g, tig);
+      const GPre4x4 gpre3_3 = gatePre4x4<APPROX, GATED ? 2 : 0 FL16_KVPK_ARG>(p, rowB, wg, h, q3Out, warp, g, tig);
+      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT FL16_DQK_ARG FL16_KVPK_ARG>(p, row0, wg, h, q0, warp, g, tig, a0, ovfMask, 1u, gateLut, &gpre3_0);
+      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT FL16_DQK_ARG FL16_KVPK_ARG>(p, row0, wg, h, q0 + BQ, warp, g, tig, a1, ovfMask, 4u, gateLut, &gpre3_1);
+      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT FL16_DQK_ARG FL16_KVPK_ARG>(p, rowB, wg, h, q2Out, warp, g, tig, a2, ovfMask, 16u, gateLut, &gpre3_2);
+      writeOut4x4<APPROX, APPROX, false, GATED ? 2 : 0, false, HAS_GATE_LUT FL16_DQK_ARG FL16_KVPK_ARG>(p, rowB, wg, h, q3Out, warp, g, tig, a3, ovfMask, 64u, gateLut, &gpre3_3);
     }
   }
 #if LF_FL8_ONLY
@@ -1726,6 +1747,13 @@ static void run16_4x4(Params p, int sms, cudaStream_t stream, bool usePdl) {
   const bool pdlUse = usePdl && (fl4x4Pdl >= 0 ? (fl4x4Pdl != 0) : (p.n < 385));
   const bool useQwg = useApprox && (fl16Qwg >= 0 ? (fl16Qwg != 0) : (p.n >= fl16QwgMinN));
   const bool useBs3 = useQwg && (fl16Bs3 != 0);
+#if LF_WIDE_KV16_PACK
+  if (GATED && p.pv8tPack && (!useQwg || !useBs3 || p.spBuf)) {
+    fprintf(stderr, "flash90_4x4: gated p.pv8tPack requires dense QWG/BS3 (n=%d, outSc=%g, sp=%d)\n",
+            p.n, p.outSc, (int)(p.spBuf != nullptr));
+    exit(1);
+  }
+#endif
   const int qt1 = (p.n + BQ - 1) / BQ, rg4 = (p.rows + 3) / 4;
   const bool p8Rem2 = ((qt1 & 3) == 2) && qt1 >= 10;
   // For each eight rows, pair the last two query tiles and reuse their

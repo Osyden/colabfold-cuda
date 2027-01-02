@@ -5,6 +5,7 @@
 #include "toutw16_384.h"
 #include "kshard.h"
 #include "q16bytes.h"
+#include "wide_kv16_pack_flags.h"
 #include "sparsegrid80.h"
 #include "sparsegrid80_d64.cuh"
 #include "tribg16.h"
@@ -8516,6 +8517,36 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_BILINEAR_QK_D32_ANY
         fl90::QK32_ATTN = false;
 #endif
+#if LF_WIDE_KV16_PACK && defined(LF_AF3_MAIN_TU)
+        uint8_t* wideKv16Ptr = nullptr;
+        const bool wideKv16C =
+#if LF_GIN256_HACC_ANY
+            (C == 256) ||
+#endif
+#if LF_GINW16_RS && LF_GINW16_RS320 && LF_GINW16_RS320_HACC
+            (C == 320) ||
+#endif
+#if LF_GINW16_RS
+            (C == 384) ||
+#endif
+            false;
+        const bool wideKv16Sp = fl90::SPARSE_PASS && fl90::GATE_OUT.sparseOk;
+        if (!kvPack && !g256 && !g256K8 && gated16 && !wide8 && !wqQk16 &&
+            q8s != 0.f && vs != 1.f && (1.f / vs >= 16.f) && !wideKv16Sp && !sparseAllowed() &&
+            !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+            haccAllowed() && approxAllowed(2) && lfmath::allowApprox() && fl90::approxExpAllowed() &&
+            fl90::trunkHacc16() && wideKv16C && D == 32 && Wd == C && heads * 32 == C &&
+            packWhole && n >= LF_WIDE_KV16_PACK_MIN && n <= 4096 && !GRID_JOIN.want &&
+            !LF_PAIR_FP16 && std::is_same_v<T, half> && std::is_same_v<P16, __nv_bfloat16> &&
+            !hasW(pre + ".qBias")) {
+          const size_t qg = (prs * 2 * Wd + 1023) & ~(size_t)1023;
+          const size_t kv = (((size_t)rows + 3) / 4) * (((size_t)n + 63) / 64) * (size_t)heads * 32768u;
+          if (qg + kv <= (prs + 128) * 4 * Wd * sizeof(T)) {
+            kvPack = reinterpret_cast<uint8_t*>(qkvgOut) + qg;
+            wideKv16Ptr = kvPack;
+          }
+        }
+#endif
         if (g256) {
           const std::string wbn = heads == 16 ? bp : concatColumns(bp + "~pad16", C, {{bp, heads, false}, {"", 16 - heads, false}});
 #if LF_BILINEAR_QK_D32_ANY
@@ -8557,7 +8588,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           }
 #endif
           const float* vBias16 = nullptr;
+#if LF_WIDE_KV16_PACK
+          if (g256K8 && kvPack && fl90::vsmoothWideOn() && Wd == C) {
+#else
           if (kvPack && fl90::vsmoothWideOn() && Wd == C) {
+#endif
             auto vc = wideVCorr(wqUse, W(pre + ".actNormOffset"), C, Wd);
             vBias16 = vc.second;
             fl90::V_CORR = vc.first;
@@ -8658,6 +8693,15 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
           if (q8sGin != 0.f) fl90::Q_BYTES = true;      // (q16bytes.h, the wide form: no KV16_BUF)
           if (!made) { fprintf(stderr, "grid attention: ginw90 refused a chunk it had taken\n"); lfExit(1); }
+#if LF_WIDE_KV16_PACK && defined(LF_AF3_MAIN_TU)
+          if (wideKv16Ptr) {
+            if (!ginw90::KV16_WRITTEN) {
+              fprintf(stderr, "grid attention: wide packed KV16 requested but producer did not emit it\n");
+              lfExit(1);
+            }
+            fl90::GATE_OUT.kvPack = wideKv16Ptr;
+          }
+#endif
         }
       }
     }
