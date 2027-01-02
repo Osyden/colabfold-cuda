@@ -180,6 +180,40 @@ class DeviceCutTest(unittest.TestCase):
             with open(cut_hdr) as f:
                 self.assertIn('inline void h()', f.read())
 
+    def test_nested_launch_bounds_array_ref_template_ops_and_cond_head(self):
+        src = (
+            'template <int R, int C, int MINB = (C <= 128 && (R == 4 || R == 5)) ? 2 : 1>\n'
+            '__global__ void __launch_bounds__(R * 128 + ((R == 5 || (C == 64 && MINB == 2)) ? 128 : 32), MINB)\n'
+            'nestedLbK(int n) {\n'
+            '  int body1 = n + 1;\n'
+            '  (void)body1;\n'
+            '}\n'
+            'template <int SD>\n'
+            '__device__ __forceinline__ void wgmmaHelper(float (&d)[128], uint64_t da) {\n'
+            '  d[0] += (float)da;\n'
+            '}\n'
+            '#if OPT\n'
+            'template <int C, bool X = false>\n'
+            '__global__ void __launch_bounds__(256, X ? 2 : 1) condHeadK(int n)\n'
+            '#else\n'
+            'template <int C>\n'
+            '__global__ void __launch_bounds__(256, 1) condHeadK(int n)\n'
+            '#endif\n'
+            '#if LF_OWN(1)\n'
+            '{\n'
+            '  int body2 = n + 2;\n'
+            '  (void)body2;\n'
+            '}\n'
+            '#else\n'
+            ';\n'
+            '#endif\n'
+        )
+        out = device_cut.cut_device(src, {'__device__', '__global__'}, {'__host__'})
+        self.assertEqual(out.count('\n'), src.count('\n'))
+        self.assertNotIn('int body1', out)
+        self.assertNotIn('d[0] +=', out)
+        self.assertNotIn('int body2', out)
+
 
 if __name__ == '__main__':
     unittest.main()

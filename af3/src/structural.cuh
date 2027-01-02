@@ -293,6 +293,7 @@ __global__ void scatterRoleBlockK(P16* __restrict__ pair, const P16* __restrict_
 // The expander and the refiner. Reads the residue batch (call before swapBatch).
 // parkTrunk: the residue trunk's pair (parkBytes long) - read by the expander alone. The refiner, the diffusion and the
 // sampler run on the structural pair, and the confidence head (af3.cu) brings it back where it finds it parked
+#if LF_BODY_H
 inline Structural expandStructural(const float* trunkSingle, const float* trunkPair, const float* targetFeat, int nRes,
                                    bool fast, float** parkTrunk = nullptr, size_t parkBytes = 0, cudaEvent_t expanded = nullptr) {
   const std::string E = "expander.";
@@ -563,6 +564,7 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
   sGuard.commit = true;
   return s;
 }
+#endif
 
 // ---------------------------------------------------------------- OpenDDE's confidence head
 // pair + s1[j] + s2[i] + the distance's bin embedding (3.25 A up, 1.25 A bins, the last open) +

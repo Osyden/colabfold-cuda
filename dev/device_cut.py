@@ -23,7 +23,32 @@ from host_cut import (
 )
 
 _DCUT_RE = re.compile(r'[/"\'#();{}]')
+_SPEC_RE = re.compile(r'\b(?:__launch_bounds__|__attribute__|alignas|noexcept|decltype)\s*\(')
+_ANGLE_OP_RE = re.compile(r'<=|>=|<<|>>|->')
 _PRELOADED = {}
+
+
+def _strip_balanced_specs(s):
+    """Strip C++/CUDA parenthesised specifiers with arbitrary paren nesting."""
+    out, i, n = [], 0, len(s)
+    while i < n:
+        m = _SPEC_RE.search(s, i)
+        if m is None:
+            out.append(s[i:])
+            break
+        out.append(s[i:m.start()])
+        e = closing(s, m.end() - 1, '(', ')')
+        if e < 0:
+            out.append(s[m.start():])
+            break
+        out.append(' ')
+        i = e + 1
+    return ''.join(out)
+
+
+def _strip_angles(s):
+    """Strip balanced template `<...>` groups without letting `<=`, `>=`, `<<`, `>>`, `->` break nesting."""
+    return bare(r'<[^<>]*>', _ANGLE_OP_RE.sub('  ', s))
 
 
 def host_macros(texts):
@@ -38,30 +63,45 @@ def device_function(head, device, host):
             or words & {'for', 'if', 'while', 'switch', 'else', 'do', 'catch', 'return',
                         'constexpr', 'consteval', 'enum', 'union', 'operator', 'using'}):
         return False
-    # Strip parenthesised C++/CUDA specifiers so a prior macro-terminated declaration
-    # (e.g. `LF_PROBE_FN void fp8ProbeK() LF_PROBE_BODY\ninline bool fp8Tensor()`) cannot bleed into `head`.
-    clean = re.sub(r'\b(?:__launch_bounds__|__attribute__|alignas|noexcept|decltype)\s*\((?:[^()]|\([^()]*\))*\)', ' ', head)
-    if clean.count('(') != 1 or clean.count(')') != 1:
+    # Strip parenthesised C++/CUDA specifiers (including multi-level nested __launch_bounds__)
+    # so a prior macro-terminated declaration cannot bleed into `head`.
+    clean = _strip_balanced_specs(head)
+    end_m = re.search(r'\)\s*(?:const|noexcept)?\s*$', clean)
+    if end_m is None:
         return False
-    p = clean.find('(')
-    if p <= 0:
+    # Match the final parameter list `(...)`, allowing nested parens like `float (&d)[128]`.
+    depth, p = 0, end_m.start()
+    while p >= 0:
+        c = clean[p]
+        if c == ')':
+            depth += 1
+        elif c == '(':
+            depth -= 1
+            if depth == 0:
+                break
+        p -= 1
+    if p <= 0 or depth != 0:
         return False
-    prefix_words = set(re.findall(r'\w+', clean[:p]))
+    # Reject stray parens before the parameter list outside template `<...>` (e.g. a split `#if` paren or prior call).
+    pre_no_tmpl = _strip_angles(clean[:p])
+    if '(' in pre_no_tmpl or ')' in pre_no_tmpl:
+        return False
+    prefix_words = set(re.findall(r'\w+', pre_no_tmpl))
     if not (prefix_words & device) or (prefix_words & host):
         return False
-    flat = bare(r'\([^()]*\)', head)           # without argument lists (including __launch_bounds__)
-    plain = bare(r'<[^<>]*>', flat)            # ... and template lists
-    name = bare(r'<[^<>]*>', clean[:p])
-    return ('=' not in plain and re.search(r'\)\s*(const|noexcept)?\s*$', head) is not None
+    flat = bare(r'\([^()]*\)', clean)           # without argument lists
+    plain = _strip_angles(flat)                 # ... and template lists
+    return ('=' not in plain
             and not re.match(r'^(static\s+|template\s*)*(struct|class)\s+\w+\s*(:|$|final)', plain)
-            and not re.search(r'\bauto\b', clean[:p]) and not re.search(r'\bclass\b', name)
-            and not re.search(r'::\s*~?\w+\s*$', clean[:p]))
+            and not re.search(r'\bauto\b', pre_no_tmpl) and not re.search(r'\bclass\b', pre_no_tmpl)
+            and not re.search(r'::\s*~?\w+\s*$', pre_no_tmpl))
 
 
 def cut_device(t, device, host):
     """Strip __global__ and pure __device__ function bodies to `;`, for empty-device host drivers.
 
-    Handles both direct `head { ... }` and guarded `head \\n #if ... \\n { ... } \\n #else \\n ; \\n #endif`.
+    Handles both direct `head { ... }` and guarded `head \\n #if ... \\n { ... } \\n #else \\n ; \\n #endif`,
+    as well as conditional `#if ... #endif` blocks inside multi-line template/kernel signatures.
     """
     i = last = start = 0
     n = len(t)
@@ -80,10 +120,26 @@ def cut_device(t, device, host):
                 if w in ('if', 'ifdef', 'ifndef'):
                     pre = strip_head(t[start:i])
                     if pre:
-                        pending_dev_head = device_function(pre, device, host)
+                        if device_function(pre, device, host):
+                            pending_dev_head = True
+                            start = j
+                            i = j
+                            continue
+                        # Conditional block inside a multi-line template/signature: keep `start`.
+                        i = j
+                        continue
+                    start = j
                 elif w in ('else', 'elif', 'endif'):
+                    if pending_dev_head:
+                        pending_dev_head = False
+                        start = j
+                    else:
+                        pre = strip_head(t[start:i])
+                        if not pre or (w in ('else', 'elif') and device_function(pre, device, host)):
+                            start = j
+                else:
                     pending_dev_head = False
-                start = j
+                    start = j
             i = j
             continue
         c = t[i]

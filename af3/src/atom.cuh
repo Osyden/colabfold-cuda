@@ -3799,7 +3799,9 @@ inline float* esmEmbeddings(int tokens, int& E, const std::string& plmOut) {
   gatherEsmRowsK<<<blocks((size_t)tokens * E), 256, 0, STREAM>>>(rows, Idev("esm.tokenRow"), out, tokens, E);
   return out;
 }
-inline float* buildTargetFeat(const std::string& plmOut = {}) {
+LF_ONCE_H float* buildTargetFeat(const std::string& plmOut = {})
+#if LF_BODY_H
+{
   resetTokenCyclicPeriod();
   int tokens = (int)M.meta("batch.tokens");
   // Materialize explicit periods before a recycle or denoiser graph can capture a host upload.
@@ -3879,3 +3881,6 @@ inline float* buildTargetFeat(const std::string& plmOut = {}) {
     Fdev("batch.deletionMean"), e.tokenAct, dn ? Idev("batch.isDna") : nullptr, tf, tokens);
   return tf;
 }
+#else
+;
+#endif
