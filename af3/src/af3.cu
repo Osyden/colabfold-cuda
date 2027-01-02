@@ -1066,6 +1066,12 @@ static int foldMain(int argc, char** argv) {
                       m == "chai1" || m == "mol1") &&
                      !proc().f32 && approxAllowed(2);
 #endif
+#if LF_ORBIT_DEC90 == 2
+    // Per job, including model or mode changes in a resident process. The
+    // Hopper image, sample count, block and retry checks stay at dispatch.
+    affn90::orbitDecModel = m == "openbind0" && !proc().f32 && proc().approx == 2 &&
+                            !sparseAllowed() && mg::WORLD == 1;
+#endif
 #if LF_OB0_CONF16
     OB0_CONF16_MODEL = m == "openbind0";
 #endif

@@ -1,11 +1,15 @@
 // Fused final-decoder-block LayerNorm + 128->3 position update projection on Hopper (sm_90a).
-// Opt-in compile-time switch (LF_ORBIT_DEC90=0 default).
+// 0: off. 1: force the original opt-in scope. 2: automatic for the models checked below.
 #pragma once
 #ifndef LF_ORBIT_DEC90
+#ifdef LF_BUILD_NO_H90_ATTN
 #define LF_ORBIT_DEC90 0
+#else
+#define LF_ORBIT_DEC90 2
 #endif
-#if LF_ORBIT_DEC90 != 0 && LF_ORBIT_DEC90 != 1
-#error "LF_ORBIT_DEC90 must be 0 or 1"
+#endif
+#if LF_ORBIT_DEC90 != 0 && LF_ORBIT_DEC90 != 1 && LF_ORBIT_DEC90 != 2
+#error "LF_ORBIT_DEC90 must be 0, 1 or 2"
 #endif
 
 #if LF_ORBIT_DEC90
@@ -23,6 +27,11 @@ struct OrbitDecSpec {
 
 #if !defined(LF_ATOM90_TU)
 inline LF_TLS OrbitDecSpec orbitDec{};
+#if LF_ORBIT_DEC90 == 2
+inline LF_TLS bool orbitDecModel = false;
+#else
+inline constexpr bool orbitDecModel = true;
+#endif
 #endif
 
 // Each final-decoder warp already holds four consecutive channels per lane (lane*4 .. lane*4+3).

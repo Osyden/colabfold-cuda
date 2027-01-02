@@ -10167,7 +10167,8 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
   float* act = scratch<float>("dec.act", qRows * C);
 #if LF_ORBIT_DEC90
   // Allocate on the uncaptured call too so stream capture never allocates scratch.
-  float* orbitUpd = (ATOM_HALF && C == 128 && NS == 5 && hopperKernels() && lfmath::allowApprox() &&
+  float* orbitUpd = (affn90::orbitDecModel && ATOM_HALF && C == 128 && NS == 5 &&
+                     hopperKernels() && lfmath::allowApprox() &&
                      !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD)
                         ? scratch<float>("orbit.dec.upd", qRows * 4)
                         : nullptr;
