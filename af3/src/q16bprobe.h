@@ -29,9 +29,9 @@ static __global__ void q16bWidenWideK(half* rec, size_t pairs, int C, float undo
 static const half* q16bWiden(const half* qkvg, int n, int heads, size_t rows, float scale) {
   if (!Q_BYTES) return qkvg;
   if (!KV16_BUF) {
-    static bool said = false; if (!said) { said = true; fprintf(stderr, "q16b: queries stored as bytes, wide form, n %d\n", n); }
+    static LF_TLS bool said = false; if (!said) { said = true; fprintf(stderr, "q16b: queries stored as bytes, wide form, n %d\n", n); }
     q16bWidenWideK<<<4096, 128, 0, STREAM>>>(const_cast<half*>(qkvg), rows * n, heads * 32, 1.f / (scale * LOG2E)); CK(cudaGetLastError());
-    static long calls = 0; cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone; CK(cudaStreamIsCapturing(STREAM, &cap));
+    static LF_TLS long calls = 0; cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone; CK(cudaStreamIsCapturing(STREAM, &cap));
     if (++calls % 480 == 0 && cap == cudaStreamCaptureStatusNone) {
       unsigned long long t = 0; if (cudaMemcpyFromSymbol(&t, Q16B_TOP, sizeof t) == cudaSuccess) fprintf(stderr, "q16b: %ld wide calls, %llu at the top code\n", calls, t);
     }
@@ -42,11 +42,12 @@ static const half* q16bWiden(const half* qkvg, int n, int heads, size_t rows, fl
   const size_t c = (size_t)n * n * heads * 32;
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone; CK(cudaStreamIsCapturing(STREAM, &cap));
   if (c > room) {
-    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-    if (cap != cudaStreamCaptureStatusNone) CK(cudaThreadExchangeStreamCaptureMode(&mode));
+    if (cap != cudaStreamCaptureStatusNone) {
+      fprintf(stderr, "q16b: cannot grow probe buffer during stream capture (need %zu > %zu); warm outside capture first\n", c, room);
+      lfExit(1);
+    }
     if (buf) { CK(cudaFree(buf)); buf = nullptr; room = 0; }
     CK(cudaMalloc(&buf, c * 2)); room = c;
-    if (cap != cudaStreamCaptureStatusNone) CK(cudaThreadExchangeStreamCaptureMode(&mode));
     fprintf(stderr, "q16b: queries stored as bytes, n %d\n", n);
   }
   q16bWidenK<<<8192, 256, 0, STREAM>>>(reinterpret_cast<const uint16_t*>(qkvg), reinterpret_cast<uint32_t*>(buf), c / 2);
