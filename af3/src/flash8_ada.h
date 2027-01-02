@@ -45,6 +45,23 @@
 #if (LF_FLASH8_ADA_BFW_H16_LT128) != 0 && (LF_FLASH8_ADA_BFW_H16_LT128) != 1
 #error "LF_FLASH8_ADA_BFW_H16_LT128 must be 0 or 1"
 #endif
+// 80-SM Ada (RTX 4080 SUPER, 64 MB L2, 320 W / 4.0 W/SM, stock consumer fmla32=1):
+// FP16-accum BFW only (keeps FP32 path untouched) using the peeled+prefetched loop
+// from n >= LF_FLASH8_ADA_BFW_H16_MIN_80 (1000) for both even and odd q64 tiles.
+// Leaves 58/60/66/128/142-SM Ada kernels and dispatch unchanged.
+// Off: --define=LF_FLASH8_ADA_BFW_H16_80=0
+#ifndef LF_FLASH8_ADA_BFW_H16_80
+#define LF_FLASH8_ADA_BFW_H16_80 1
+#endif
+#if (LF_FLASH8_ADA_BFW_H16_80) != 0 && (LF_FLASH8_ADA_BFW_H16_80) != 1
+#error "LF_FLASH8_ADA_BFW_H16_80 must be 0 or 1"
+#endif
+#ifndef LF_FLASH8_ADA_BFW_H16_MIN_80
+#define LF_FLASH8_ADA_BFW_H16_MIN_80 1000
+#endif
+#ifndef LF_FLASH8_ADA_BFW_H16_ODD_80
+#define LF_FLASH8_ADA_BFW_H16_ODD_80 1000
+#endif
 #ifndef LF_FLASH8_ADA_BFW_WS_FP32
 #define LF_FLASH8_ADA_BFW_WS_FP32 0   // desktop RTX Ada on 58..127 SMs, FP32 sums only. Keep LT128 as the broader experiment.
 #endif
@@ -94,6 +111,9 @@ static_assert(SMEM_H16 == 98304u && SMEM_H16 <= 99u * 1024u, "SMEM_H16 fits 99 K
 // Verify native sm_89 SASS (CUDA >= 12.8) and raise max dynamic SMEM. Call once outside CUDA graph capture.
 LF_SM89_120_FALSE(bool readyFp32());
 LF_SM89_120_FALSE(bool readyH16());
+#if LF_FLASH8_ADA_BFW_H16_80 && !LF_FLASH8H_ADA_OPT
+LF_SM89_120_FALSE(bool readyH16Opt());
+#endif
 
 #if defined(LF_BUILD_NO_SM89_120)
 inline void launchFp32(bool, bool, const half*, const uint8_t*, const uint8_t*, const half*, int,
@@ -120,6 +140,20 @@ inline void launchH16(bool, const half*, const uint8_t*, const uint8_t*, const h
   std::fprintf(stderr, "%s requires an sm_89 or sm_120a/sm_121a image\n", __func__);
   std::exit(1);
 }
+#if LF_FLASH8_ADA_BFW_H16_80 && !LF_FLASH8H_ADA_OPT
+inline void launchH16Opt(bool, const half*, const uint8_t*, const uint8_t*, const half*, int,
+                         half*, int, int, int, size_t, int, unsigned*, cudaStream_t
+#if LF_GRID_QG_PACK
+                         , bool = false
+#endif
+#if LF_VSMOOTH_SM89
+                         , const float* = nullptr
+#endif
+                         ) {
+  std::fprintf(stderr, "%s requires an sm_89 or sm_120a/sm_121a image\n", __func__);
+  std::exit(1);
+}
+#endif
 #else
 void launchFp32(bool spec, bool nogate,
                 const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int biasStride,
@@ -142,6 +176,18 @@ void launchH16(bool nogate,
                , const float* vCorr = nullptr
 #endif
                );
+#if LF_FLASH8_ADA_BFW_H16_80 && !LF_FLASH8H_ADA_OPT
+void launchH16Opt(bool nogate,
+                  const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int biasStride,
+                  half* out, int n, int NK, int heads, size_t rows, int sw, unsigned* pvOvf, cudaStream_t stream
+#if LF_GRID_QG_PACK
+                  , bool qgPack = false
+#endif
+#if LF_VSMOOTH_SM89
+                  , const float* vCorr = nullptr
+#endif
+                  );
+#endif
 #endif
 #endif
 

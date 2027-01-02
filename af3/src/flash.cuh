@@ -5668,16 +5668,53 @@ LF_ONCE_T bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const ui
 #endif
 #if LF_FLASH8_ADA_BFW && defined(LF_AF3_MAIN_TU)
   const int bfwSmsH = gemm16Sms();
+#if LF_FLASH8_ADA_BFW_H16_80
+  const bool bfwH16Sms80 = bfwSmsH == 80;
+#else
+  constexpr bool bfwH16Sms80 = false;
+#endif
   const bool bfwSmsHOk = bfwSmsH >= LF_FLASH8_ADA_BFW_SMS ||
                          (LF_FLASH8_ADA_BFW_L4 && flash8AdaBfwIsL4()) ||
+                         bfwH16Sms80 ||
                          ((LF_FLASH8_ADA_BFW_LT128 || LF_FLASH8_ADA_BFW_H16_LT128) &&
                           bfwSmsH >= 58 && bfwSmsH < 128);
   if (ccOf() == 89 && bfwSmsHOk && q8 && !qBias && (NK & 63) == 0 && fitsSmem(flash8_ada::SMEM_H16)) {
     const int q64 = (n + 63) >> 6;
-    const int minN = bfwSmsH >= 140 ? 768 : bfwSmsH >= 128 ? LF_FLASH8_ADA_BFW_H16_MIN_128 : LF_FLASH8_ADA_BFW_MIN_LT128;
-    const int oddMin = bfwSmsH >= 140 ? LF_FLASH8_ADA_BFW_H16_ODD_140 : bfwSmsH >= 128 ? LF_FLASH8_ADA_BFW_H16_ODD_128 : LF_FLASH8_ADA_BFW_MIN_LT128;
+    const int minN = bfwSmsH >= 140 ? 768
+                   : bfwSmsH >= 128 ? LF_FLASH8_ADA_BFW_H16_MIN_128
+                   : bfwH16Sms80    ? LF_FLASH8_ADA_BFW_H16_MIN_80
+                                    : LF_FLASH8_ADA_BFW_MIN_LT128;
+    const int oddMin = bfwSmsH >= 140 ? LF_FLASH8_ADA_BFW_H16_ODD_140
+                     : bfwSmsH >= 128 ? LF_FLASH8_ADA_BFW_H16_ODD_128
+                     : bfwH16Sms80    ? LF_FLASH8_ADA_BFW_H16_ODD_80
+                                      : LF_FLASH8_ADA_BFW_MIN_LT128;
     if (n >= minN && ((q64 & 1) == 0 || n >= oddMin) &&
         (((rows + flash8_ada::RR_H16 - 1) / flash8_ada::RR_H16) * (size_t)heads <= 65535)) {
+#if LF_FLASH8_ADA_BFW_H16_80 && !LF_FLASH8H_ADA_OPT
+      if (bfwH16Sms80) {
+        static LF_TLS int stateHOpt = -1;
+        if (stateHOpt < 0 && !capturingNow()) stateHOpt = flash8_ada::readyH16Opt() ? 1 : 0;
+        if (stateHOpt == 1) {
+#if LF_GATE_OUT_SM12
+          const bool ng = go12::GATE_OUT12.in;
+#else
+          const bool ng = false;
+#endif
+          flash8_ada::launchH16Opt(ng, qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, sw12, ovf12, STREAM
+#if LF_GRID_QG_PACK
+              , qgPack
+#endif
+#if LF_VSMOOTH_SM89
+              , vCorr
+#endif
+              );
+#if LF_GATE_OUT_SM12
+          if (ng) go12::GATE_OUT12.att = true;
+#endif
+          return true;
+        }
+      } else {
+#endif
       static LF_TLS int stateH = -1;
       if (stateH < 0 && !capturingNow()) stateH = flash8_ada::readyH16() ? 1 : 0;
       if (stateH == 1) {
@@ -5699,6 +5736,9 @@ LF_ONCE_T bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const ui
 #endif
         return true;
       }
+#if LF_FLASH8_ADA_BFW_H16_80 && !LF_FLASH8H_ADA_OPT
+      }
+#endif
     }
   }
 #endif
