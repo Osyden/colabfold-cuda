@@ -22,6 +22,37 @@ MODES = (
 FLAGS = ("LF_FL16_SEER_WIDE", "LF_FL16_SEER_GROUPS", "LF_FL_SEER_JOINT", "LF_FL_SEER_WIDE_JOINT")
 
 
+def switched_off(source, switch):
+    """The text as the preprocessor leaves it with one flat switch at 0."""
+    out, state = [], None   # None outside, False in the dropped arm, True in the kept arm
+    depth = 0
+    for line in source.splitlines(keepends=True):
+        word = line.split()
+        if state is None:
+            if word[:1] == ["#if"] and word[1:] == [switch]:
+                state, depth = False, 0
+            else:
+                out.append(line)
+            continue
+        if line.startswith("#if"):
+            depth += 1
+        elif depth == 0 and word[:1] == ["#else"]:
+            state = True
+            continue
+        elif depth == 0 and word[:1] == ["#elif"]:
+            raise ValueError(f"{switch}: #elif is not read here")
+        elif line.startswith("#endif"):
+            if depth == 0:
+                state = None
+                continue
+            depth -= 1
+        if state:
+            out.append(line)
+    if state is not None:
+        raise ValueError(f"{switch}: #if without #endif")
+    return "".join(out)
+
+
 def excerpt(source, begin, end):
     occurrences = source.count(begin)
     if occurrences > 1:

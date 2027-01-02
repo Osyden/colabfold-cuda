@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from check_hopper16_masks import excerpt
+from check_hopper16_masks import excerpt, switched_off
 from host_cxx import compiler_command, compiler_flags
 
 HERE = Path(__file__).resolve().parent
@@ -39,11 +39,11 @@ def extract(source):
     qwg_output = qwg_output.removesuffix("\n      const GPre4x4 gpre2_0")
     row_output = excerpt(consumer, "      const int rowB =", "\n      const GPre4x4 gpre3_0")
     row_output = row_output.removesuffix("\n      const GPre4x4 gpre3_0")
-    return "\n".join((width, four_p, warpgroup, lanes, skip.removesuffix("\n    auto scaleQTile"), trip, wg_u, trip_slots,
+    return "\n".join((width, "#define FL16_KVPK_ARG", four_p, warpgroup, lanes, skip.removesuffix("\n    auto scaleQTile"), trip, wg_u, trip_slots,
                       call_group(consumer, "gpre0_0"), "      } else {",
                       call_group(consumer, "gpre1_0"), "      }", qwg, bias_slot, qwg_output,
                       call_group(consumer, "gpre2_0"), "    } else {", row_output,
-                      call_group(consumer, "gpre3_0"), "    }", "#undef FL16_DQK_ARG", ""))
+                      call_group(consumer, "gpre3_0"), "    }", "#undef FL16_DQK_ARG", "#undef FL16_KVPK_ARG", ""))
 
 
 def main():
@@ -52,7 +52,8 @@ def main():
     parser.add_argument("--sanitize", default="")
     args = parser.parse_args()
     try:
-        lifted = extract((args.repo / "af3/src/flash90_4x4_16_tu.cu").read_text())
+        source = (args.repo / "af3/src/flash90_4x4_16_tu.cu").read_text()
+        lifted = extract(switched_off(source, "LF_WIDE_KV16_PACK"))
         compiler = compiler_command()
     except (OSError, ValueError) as error:
         parser.error(str(error))

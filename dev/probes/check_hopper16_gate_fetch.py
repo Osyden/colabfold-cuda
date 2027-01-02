@@ -6,7 +6,7 @@ import re
 import subprocess
 import tempfile
 
-from check_hopper16_masks import excerpt
+from check_hopper16_masks import excerpt, switched_off
 from host_cxx import compiler_command, compiler_flags
 
 
@@ -48,7 +48,7 @@ def main():
     args = parser.parse_args()
     try:
         source = args.repo / "af3/src/flash90_4x4_common.cuh"
-        lifted = extract(source.read_text())
+        lifted = extract(switched_off(source.read_text(), "LF_WIDE_KV16_PACK"))
         compiler = compiler_command()
     except (OSError, ValueError) as error:
         parser.error(str(error))
