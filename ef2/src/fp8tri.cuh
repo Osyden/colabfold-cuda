@@ -26,12 +26,20 @@ inline const W& tiles8(const std::string& Tn, int C) {
   unsigned hm = 0;
   CK(cudaMemcpyAsync(&hm, dm, 4, cudaMemcpyDeviceToHost, STREAM));
   CK(cudaStreamSynchronize(STREAM));
-  float mx; memcpy(&mx, &hm, 4);
-  int k = 0;
-  if (mx > 0.f) { while (mx * ldexpf(1.f, k + 1) <= 448.f) ++k; while (mx * ldexpf(1.f, k) > 448.f) --k; }
-  W r; r.inv = ldexpf(1.f, -k);
+  float scale = 1.f;
+  W r;
+  if ((hm & 0x7F800000u) == 0x7F800000u) {
+    scale = std::nanf("");
+    r.inv = std::nanf("");
+  } else {
+    float mx; memcpy(&mx, &hm, 4);
+    int k = 0;
+    if (mx > 0.f) { while (mx * ldexpf(1.f, k + 1) <= 448.f) ++k; while (mx * ldexpf(1.f, k) > 448.f) --k; }
+    scale = ldexpf(1.f, k);
+    r.inv = ldexpf(1.f, -k);
+  }
   F8* o = wpool<F8>(n);
-  launchTriTiles8(wt, o, C, ldexpf(1.f, k), STREAM);
+  launchTriTiles8(wt, o, C, scale, STREAM);
   r.wt = o;
   return cache[Tn] = r;
 }

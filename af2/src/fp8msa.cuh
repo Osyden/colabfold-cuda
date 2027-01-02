@@ -31,10 +31,16 @@ inline bool on() {
 __global__ void absMaxHalfK(const half* __restrict__ w, size_t n, unsigned* __restrict__ out)
 #if LF_OWN(0)
 {
-  float m = 0.f;
-  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) m = fmaxf(m, fabsf(__half2float(w[i])));
-  for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(~0u, m, o));
-  if ((threadIdx.x & 31) == 0) atomicMax(out, __float_as_uint(m));     // (non-negative floats order as their bits)
+  unsigned m = 0u;
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+    const unsigned a = __float_as_uint(__half2float(w[i])) & 0x7FFFFFFFu;
+    if (a > m) m = a;
+  }
+  for (int o = 16; o; o >>= 1) {
+    const unsigned v = __shfl_xor_sync(~0u, m, o);
+    if (v > m) m = v;
+  }
+  if ((threadIdx.x & 31) == 0 && m != 0u) atomicMax(out, m > 0x7F800000u ? 0x7FC00000u : m);
 }
 #else
 ;
@@ -121,13 +127,21 @@ inline const W& weight(const std::string& key, const half* w, int in, int out) {
   unsigned hm = 0;
   CK(cudaMemcpyAsync(&hm, dm, 4, cudaMemcpyDeviceToHost, STREAM));
   CK(cudaStreamSynchronize(STREAM));         // (once a weight, in the warm-up or the first pass - never inside a capture)
-  float mx; memcpy(&mx, &hm, 4);
-  int k = 0;
-  if (mx > 0.f) { while (mx * ldexpf(1.f, k + 1) <= 448.f) ++k; while (mx * ldexpf(1.f, k) > 448.f) --k; }
-  W r; r.inv = ldexpf(1.f, -k);
+  float scale = 1.f;
+  W r;
+  if ((hm & 0x7F800000u) == 0x7F800000u) {
+    scale = std::nanf("");
+    r.inv = std::nanf("");
+  } else {
+    float mx; memcpy(&mx, &hm, 4);
+    int k = 0;
+    if (mx > 0.f) { while (mx * ldexpf(1.f, k + 1) <= 448.f) ++k; while (mx * ldexpf(1.f, k) > 448.f) --k; }
+    scale = ldexpf(1.f, k);
+    r.inv = ldexpf(1.f, -k);
+  }
   F8* wt = wpool<F8>((size_t)in * out);
   dim3 g((out + 31) / 32, (in + 31) / 32), b(32, 8);
-  toF8TK<<<g, b, 0, STREAM>>>(w, wt, in, out, ldexpf(1.f, k));
+  toF8TK<<<g, b, 0, STREAM>>>(w, wt, in, out, scale);
   r.wt = wt;
   if (LF_FP8_EMULATE || !hasFp8()) {
     half* wh = wpool<half>((size_t)in * out); __nv_bfloat16* wb = wpool<__nv_bfloat16>((size_t)in * out);

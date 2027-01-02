@@ -1297,9 +1297,16 @@ __global__ void pack8K(const half* __restrict__ packed, uint8_t* __restrict__ ou
 __global__ void absMaxHK(const half* __restrict__ w, size_t n, unsigned* __restrict__ out)
 #if LF_OWN(0)
 {
-  float m = 0.f;
-  for (size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x; e < n; e += (size_t)gridDim.x * blockDim.x) m = fmaxf(m, fabsf(__half2float(w[e])));
-  if (m > 0.f) atomicMax(out, __float_as_uint(m));       // (non-negative floats order as their bits)
+  unsigned m = 0u;
+  for (size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x; e < n; e += (size_t)gridDim.x * blockDim.x) {
+    const unsigned a = __float_as_uint(__half2float(w[e])) & 0x7FFFFFFFu;
+    if (a > m) m = a;
+  }
+  for (int o = 16; o; o >>= 1) {
+    const unsigned v = __shfl_xor_sync(~0u, m, o);
+    if (v > m) m = v;
+  }
+  if ((threadIdx.x & 31) == 0 && m != 0u) atomicMax(out, m > 0x7F800000u ? 0x7FC00000u : m);
 }
 #else
 ;
@@ -1380,7 +1387,7 @@ inline std::pair<uint8_t*, float>& getTriInW8(const std::string& Tn) {
     const half* wp = getTriInW16(Tn);
     const size_t e = (size_t)NAB * 64 * CZ;
     const float mx = absMaxH(wp, e);
-    const float scale = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+    const float scale = !std::isfinite(mx) ? std::nanf("") : (mx > 0.f ? exp2f(floorf(log2f(448.f / mx))) : 1.f);
     w8.first = wpool<uint8_t>(e); w8.second = scale;
     pack8K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(wp, w8.first, scale, e);
   }
