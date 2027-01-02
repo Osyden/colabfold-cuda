@@ -550,11 +550,11 @@ inline std::vector<std::vector<float>> sample(const Denoiser& d, const SamplerSe
     SamplerGraphGuard graphGuard{stepGraph, STREAM};
     bool graphBatchIs1 = false;
 #if LF_BE2_DENSE90
-    bool tryGraph = GEMM_HALF && (d.tbias != nullptr || d.tbias16 != nullptr) && n > 0 && steps >= 3 &&
-                    dimP(SM + "readout/q_to_hidden/weight", 0) == 384;
+    bool tryGraph = samplerGraphAutoAllowed() && GEMM_HALF && (d.tbias != nullptr || d.tbias16 != nullptr) &&
+                    n > 0 && steps >= 3 && dimP(SM + "readout/q_to_hidden/weight", 0) == 384;
 #else
-    bool tryGraph = GEMM_HALF && d.tbias != nullptr && n > 0 && steps >= 3 &&
-                    dimP(SM + "readout/q_to_hidden/weight", 0) == 384;
+    bool tryGraph = samplerGraphAutoAllowed() && GEMM_HALF && d.tbias != nullptr &&
+                    n > 0 && steps >= 3 && dimP(SM + "readout/q_to_hidden/weight", 0) == 384;
 #endif
 #if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
     const char* graphEndsIn = nullptr;
