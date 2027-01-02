@@ -121,52 +121,6 @@ __global__ void samplerEulerMetaK(float* __restrict__ x, const float* __restrict
 #else
 ;
 #endif
-__global__ void __launch_bounds__(256) samplerPreBatchK(float* __restrict__ xAll, const float* __restrict__ mask,
-                                                        const float* __restrict__ noiseAll, const StepFrame* __restrict__ frames, int A)
-#if LF_OWN(0)
-{
-  __shared__ double red[8][4];
-  __shared__ double cen[3];
-  const int s = (int)blockIdx.x;
-  float* x = xAll + (size_t)s * A * 3;
-  const float* noise = noiseAll + (size_t)s * A * 3;
-  const StepFrame f = frames[s];
-  const int tx = threadIdx.x, warp = tx >> 5, lane = tx & 31;
-  double tot = 0, c0 = 0, c1 = 0, c2 = 0;
-  for (int a = tx; a < A; a += 256) { const double m = mask[a]; tot += m; c0 += m * x[a * 3]; c1 += m * x[a * 3 + 1]; c2 += m * x[a * 3 + 2]; }
-  for (int o = 16; o; o >>= 1) {
-    tot += __shfl_xor_sync(~0u, tot, o); c0 += __shfl_xor_sync(~0u, c0, o); c1 += __shfl_xor_sync(~0u, c1, o); c2 += __shfl_xor_sync(~0u, c2, o);
-  }
-  if (lane == 0) { red[warp][0] = tot; red[warp][1] = c0; red[warp][2] = c1; red[warp][3] = c2; }
-  __syncthreads();
-  if (tx == 0) {
-    double t = 0, s0 = 0, s1 = 0, s2 = 0;
-    for (int k = 0; k < 8; ++k) { t += red[k][0]; s0 += red[k][1]; s1 += red[k][2]; s2 += red[k][3]; }
-    if (t < 1.0) t = 1.0;
-    cen[0] = s0 / t; cen[1] = s1 / t; cen[2] = s2 / t;
-  }
-  __syncthreads();
-  const double c[3] = {cen[0], cen[1], cen[2]};
-  for (int a = tx; a < A; a += 256) {
-    const double p0 = x[a * 3] - c[0], p1 = x[a * 3 + 1] - c[1], p2 = x[a * 3 + 2] - c[2];
-#pragma unroll
-    for (int k = 0; k < 3; ++k) x[a * 3 + k] = (float)(p0 * f.R[k] + p1 * f.R[3 + k] + p2 * f.R[6 + k] + f.sh[k]) + noise[a * 3 + k];
-  }
-}
-#else
-;
-#endif
-// x += f (x - d)
-__global__ void samplerEulerK(float* __restrict__ x, const float* __restrict__ d, double f, int n)
-#if LF_OWN(0)
-{
-  const int k = blockIdx.x * blockDim.x + threadIdx.x;
-  if (k < n) x[k] = (float)(x[k] + f * (x[k] - d[k]));
-}
-#else
-;
-#endif
-
 // the whole sampler; returns the final coordinates [A, 3] on the host
 // what a sampler step's prediction is handed to (ef2.cu's --frames): the denoised positions on the device
 // On a failed sample, drain its copies while the host vectors are still alive.
