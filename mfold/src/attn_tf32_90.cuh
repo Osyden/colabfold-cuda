@@ -302,6 +302,7 @@ attnGqa4Tf32Wgmma90K(const float* __restrict__ qkv, const float* __restrict__ K,
   }
 
   if (own != nullptr) {
+    const unsigned mask4 = 0x0000000fu << (g * 4);
     if (ownA >= 0) {
       const float* kp = K + (size_t)ownA * (size_t)kStride + khOff;
       const float* vp = V + (size_t)ownA * (size_t)kStride + khOff;
@@ -312,7 +313,7 @@ attnGqa4Tf32Wgmma90K(const float* __restrict__ qkv, const float* __restrict__ K,
         float2 q2 = *reinterpret_cast<const float2*>(dynSmem + (uint32_t)(wg * 16384) + sw128_64x64_off(lrA, col));
         dot += q2.x * kp[col] + q2.y * kp[col + 1];
       }
-      dot += __shfl_xor_sync(0xffffffffu, dot, 1); dot += __shfl_xor_sync(0xffffffffu, dot, 2);
+      dot += __shfl_xor_sync(mask4, dot, 1); dot += __shfl_xor_sync(mask4, dot, 2);
       float sc = dot * scaleLog2, mNew = fmaxf(mA, sc);
       float corr = (mNew == -INFINITY) ? 1.f : exp2f(mA - mNew);
       float w = (sc == -INFINITY) ? 0.f : exp2f(sc - mNew);
@@ -334,7 +335,7 @@ attnGqa4Tf32Wgmma90K(const float* __restrict__ qkv, const float* __restrict__ K,
         float2 q2 = *reinterpret_cast<const float2*>(dynSmem + (uint32_t)(wg * 16384) + sw128_64x64_off(lrB, col));
         dot += q2.x * kp[col] + q2.y * kp[col + 1];
       }
-      dot += __shfl_xor_sync(0xffffffffu, dot, 1); dot += __shfl_xor_sync(0xffffffffu, dot, 2);
+      dot += __shfl_xor_sync(mask4, dot, 1); dot += __shfl_xor_sync(mask4, dot, 2);
       float sc = dot * scaleLog2, mNew = fmaxf(mB, sc);
       float corr = (mNew == -INFINITY) ? 1.f : exp2f(mB - mNew);
       float w = (sc == -INFINITY) ? 0.f : exp2f(sc - mNew);
