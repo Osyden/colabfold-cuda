@@ -91,6 +91,10 @@ template __global__ void gatedAddAdaLnRowsK<__half, true, __half, 4>(float*, __h
 template __global__ void gatedAddAdaLnRowsK<float, false, float, 4>(float*, float const*, float const*, float const*, float const*, float*, unsigned long, int, unsigned long);
 template __global__ void gatedAddAdaLnRowsK<float, false, float, 5>(float*, float const*, float const*, float const*, float const*, float*, unsigned long, int, unsigned long);
 template __global__ void gatedAddAdaLnRowsK<float, true, float, 4>(float*, float const*, float const*, float const*, float const*, float*, unsigned long, int, unsigned long);
+template __global__ void gin90::gin90K<2, 3, false, false>(const __grid_constant__ gin90::Params);
+template __global__ void gin90::gin90K<2, 3, true, false>(const __grid_constant__ gin90::Params);
+template __global__ void gin90::gin90K<2, 3, true, true>(const __grid_constant__ gin90::Params);
+template __global__ void gin90::gin90K<2, 4, false, false>(const __grid_constant__ gin90::Params);
 template __global__ void layerNormSlowK<0>(float const*, float*, unsigned long, int, float const*, float const*);
 template __global__ void layerNormSlowK<128>(float const*, float*, unsigned long, int, float const*, float const*);
 template __global__ void layerNormSlowK<16>(float const*, float*, unsigned long, int, float const*, float const*);
@@ -120,6 +124,21 @@ template __global__ void swigluK<float, false, -1, false>(float const*, float*, 
 template __global__ void swigluK<float, false, 0, false>(float const*, float*, unsigned long, int, int, float);
 template __global__ void swigluK<float, true, -1, false>(float const*, float*, unsigned long, int, int, float);
 template __global__ void swigluK<float, true, 0, false>(float const*, float*, unsigned long, int, int, float);
+template __global__ void tri90::gin256F16K<16>(const __grid_constant__ tri90::Q16Params);
+template __global__ void tri90::gin256F16K<8>(const __grid_constant__ tri90::Q16Params);
+template __global__ void tri90::gin256F16W128K<8, false>(const __grid_constant__ tri90::Q16Params);
+template __global__ void tri90::gin256F16W128K<8, true>(const __grid_constant__ tri90::Q16Params);
+#if LF_LIVE_UNITS_256_GRAN   // (the runtime-width transitions: 128-unit live granularity at 256 channels, ef2/src/live256_gran.h)
+template __global__ void tri90::goutTrans256SRK<0>(const __grid_constant__ tri90::GoutTParams);
+#endif
+template __global__ void tri90::goutTrans256SRK<1024>(const __grid_constant__ tri90::GoutTParams);
+template __global__ void tri90::goutTrans256SRK<512>(const __grid_constant__ tri90::GoutTParams);
+template __global__ void tri90::triOut90K<false>(const __grid_constant__ tri90::OParams);
+template __global__ void tri90::triOut90K<true>(const __grid_constant__ tri90::OParams);
+template __global__ void tri90::triOutDual90K<0, 2>(const __grid_constant__ tri90::DualParams);
+template __global__ void tri90::triOutDual90K<1, 3>(const __grid_constant__ tri90::DualParams);
+template __global__ void tri90::triOutDual90K<2, 3>(const __grid_constant__ tri90::DualParams);
+template __global__ void tri90::triOutDual90K<3, 3>(const __grid_constant__ tri90::DualParams);
 template __global__ void widegemm80::triInBlockedGemm80K<320, __nv_bfloat16, false, false>(__half const*, float const*, __half const*, __nv_bfloat16*, __half*, int, int, int, int, int, unsigned long, unsigned long, unsigned long, int, int, int, unsigned long, unsigned int*);
 template __global__ void widegemm80::triInBlockedGemm80K<320, __nv_bfloat16, false, true>(__half const*, float const*, __half const*, __nv_bfloat16*, __half*, int, int, int, int, int, unsigned long, unsigned long, unsigned long, int, int, int, unsigned long, unsigned int*);
 template __global__ void widegemm80::triInBlockedGemm80K<320, __nv_bfloat16, true, false>(__half const*, float const*, __half const*, __nv_bfloat16*, __half*, int, int, int, int, int, unsigned long, unsigned long, unsigned long, int, int, int, unsigned long, unsigned int*);

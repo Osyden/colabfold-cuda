@@ -108,7 +108,7 @@ template <int XS> GIN90_DEVI void chainB(float (&acc)[8], uint64_t da, uint64_t 
 // straight into its Q fragments (no bias on the pair attention's queries)
 template <int RW, int NB, bool K8 = false, bool Q8 = false>
 __global__ void __launch_bounds__(128 * RW, 1) gin90K(const __grid_constant__ Params p)
-#if LF_OWN(3)
+#if LF_OWN_AF3(3, 12)
 {
 #if LF_GIN90
   using namespace tr90;      // (its PTX helpers: barriers, TMA, the wgmma fences, the swizzle and the packs)

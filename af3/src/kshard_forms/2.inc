@@ -109,13 +109,21 @@ template __global__ void lnh90::lnh90WK<384, 2, 2>(const __grid_constant__ lnh90
 template __global__ void lnh90::lnh90WK<448, 2, 1>(const __grid_constant__ lnh90::ParamsW);
 template __global__ void lnh90::lnh90WK<512, 2, 1>(const __grid_constant__ lnh90::ParamsW);
 template __global__ void tri90::transIn90K<false, false, 1024, false>(const __grid_constant__ tri90::TParams);
-template __global__ void tri90::transIn90K<true, false, 1024, false>(const __grid_constant__ tri90::TParams);
-template __global__ void tri90::transIn90K<true, false, 1024, true>(const __grid_constant__ tri90::TParams);
-template __global__ void tri90::transIn90K<true, false, 512, false>(const __grid_constant__ tri90::TParams);
-template __global__ void tri90::transIn90K<true, false, 512, true>(const __grid_constant__ tri90::TParams);
-template __global__ void tri90::triOutDualTrans90F16K<false>(const __grid_constant__ tri90::DualTrans16Params);
-template __global__ void tri90::triOutDualTrans90F16K<true>(const __grid_constant__ tri90::DualTrans16Params);
 #if LF_LIVE_UNITS_256_GRAN   // (the runtime-width transitions: 128-unit live granularity at 256 channels, ef2/src/live256_gran.h)
 template __global__ void tri90::transIn90K<true, false, 0, false>(const __grid_constant__ tri90::TParams);
 template __global__ void tri90::transIn90K<true, false, 0, true>(const __grid_constant__ tri90::TParams);
 #endif
+template __global__ void tri90::transIn90K<true, false, 1024, false>(const __grid_constant__ tri90::TParams);
+template __global__ void tri90::transIn90K<true, false, 1024, true>(const __grid_constant__ tri90::TParams);
+template __global__ void tri90::transIn90K<true, false, 512, false>(const __grid_constant__ tri90::TParams);
+template __global__ void tri90::transIn90K<true, false, 512, true>(const __grid_constant__ tri90::TParams);
+#if LF_LIVE_UNITS_256_GRAN   // (the runtime-width transitions: 128-unit live granularity at 256 channels, ef2/src/live256_gran.h)
+template __global__ void tri90::transIn90SRK<0, false>(const __grid_constant__ tri90::TParams);
+template __global__ void tri90::transIn90SRK<0, true>(const __grid_constant__ tri90::TParams);
+#endif
+template __global__ void tri90::transIn90SRK<1024, false>(const __grid_constant__ tri90::TParams);
+template __global__ void tri90::transIn90SRK<1024, true>(const __grid_constant__ tri90::TParams);
+template __global__ void tri90::transIn90SRK<512, false>(const __grid_constant__ tri90::TParams);
+template __global__ void tri90::transIn90SRK<512, true>(const __grid_constant__ tri90::TParams);
+template __global__ void tri90::triOutDualTrans90F16K<false>(const __grid_constant__ tri90::DualTrans16Params);
+template __global__ void tri90::triOutDualTrans90F16K<true>(const __grid_constant__ tri90::DualTrans16Params);

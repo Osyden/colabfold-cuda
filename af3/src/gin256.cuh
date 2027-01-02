@@ -635,7 +635,7 @@ static_assert(W128_SMEM <= 232448, "gin256F16W128 shared memory");
 
 template <int NB>
 __global__ void __launch_bounds__(NTHR, 1) gin256F16K(const __grid_constant__ Q16Params p)
-#if LF_OWN(3)
+#if LF_OWN_AF3(3, 12)
 {
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -881,7 +881,7 @@ template <int NB128, bool BY = false, bool QK32 = false>
 template <int NB128, bool BY = false>
 #endif
 __global__ void __launch_bounds__(NTHR, 1) gin256F16W128K(const __grid_constant__ Q16Params p)
-#if LF_OWN(3)
+#if LF_OWN_AF3(3, 12)
 {
 #if LF_TRI90
 #if LF_BILINEAR_QK_D32 == 0

@@ -1,5 +1,5 @@
-// Separate translation unit (part 2: FP8, zy8out90, qkvw8, ZeroY192, SpDown, PackColW8/QuantRowE4)
-// for Hopper denoiser GEMM kernels (part 1 lives in denoisegemm90_tu.cu).
+// Separate translation unit (part 2: FP8, zy8out90, qkvw8, PackColW8/QuantRowE4)
+// for Hopper denoiser GEMM kernels (part 1 in denoisegemm90_tu.cu, part 3 in denoisegemm90_c_tu.cu).
 #define LF_DENOISEGEMM90_TU 1
 #define LF_DENOISEGEMM90_PART 2
 #include "tu_common.cuh"
@@ -97,15 +97,4 @@ void tu_runOut16(bool down, const half* x, const half* w, half* out, int M, bool
   if (down) { if (hacc) zy8::runOut16<true, 1536>(x, w, out, M, sms); else zy8::runOut16<false, 1536>(x, w, out, M, sms); }
   else      { if (hacc) zy8::runOut16<true, 768>(x, w, out, M, sms);  else zy8::runOut16<false, 768>(x, w, out, M, sms); }
 }
-void tu_launchF16ZeroY192(const half* x, const half* wKMajor, half* out, int M, int N, int K, cudaStream_t stream, bool usePdl) {
-  gStream = stream; gPdl = usePdl;
-  launchF16ZeroY192(x, wKMajor, out, M, N, K);
-}
-#if defined(LF_DIFF_SP24) && LF_DIFF_SP24
-void tu_launchF16SpDown(const half* xComp, const uint32_t* meta, const half* wKMajor, half* out, int M, int N, int K, bool hacc, cudaStream_t stream, bool usePdl) {
-  gStream = stream; gPdl = usePdl;
-  launchF16SpDown(xComp, meta, wKMajor, out, M, N, K, hacc);
-}
-#endif
-
 }  // namespace dgemm90

@@ -1331,7 +1331,7 @@ for port in "${ports[@]}"; do
         af[23]:tout90_tu.cu|af[23]:tout90_hot_tu.cu|\
         af3:ginw90_tu.cu|af3:ginw90_many_tu.cu|af3:tinw90_tu.cu|af3:toutw90_tu.cu|af3:atom90_tu.cu|af3:upswiglu90_tu.cu|\
         af3:tok90_tu.cu|af3:tok90_e8_tu.cu|af3:tok90_vt8_tu.cu|af3:tok90_hot_tu.cu|af3:tok90_hot_vt8_tu.cu|af3:tokw8_tu.cu|\
-        af[23]:opmfused90_tu.cu|af3:chai_triout90_tu.cu|af3:denoisegemm90_tu.cu|af3:denoisegemm90_b_tu.cu|\
+        af[23]:opmfused90_tu.cu|af3:chai_triout90_tu.cu|af3:denoisegemm90_tu.cu|af3:denoisegemm90_b_tu.cu|af3:denoisegemm90_c_tu.cu|\
         af3:glu90_tu.cu|af3:glu90_wide_tu.cu|af3:goutw90_tu.cu|af3:msapwa90_tu.cu|af3:st90_tu.cu|af3:tin90_tu.cu|\
         af2:colattn90_tu.cu|af2:colfp8_90_tu.cu|af2:coltr90_e8_tu.cu|af2:msa_attn90_tu.cu|af2:msa_colpack90_tu.cu|\
         af2:msa_rowqkvg90_tu.cu|af2:msatr90_3wg_tu.cu|af2:opm90_af2_tu.cu|af2:qkvg90_tu.cu|af2:rowfp8_90_tu.cu|\
@@ -1393,7 +1393,7 @@ for port in "${ports[@]}"; do
         *:diffusion_driver_tu.cu) heavy+=("$x") ;;
         *:flash90_4x4_8_hot_tu.cu|*:flash90_4x4_8_gated_hot_tu.cu|*:flash90_4x4_16_hot_tu.cu) med+=("$x") ;;
         *:flash90_4x4_8*_tu.cu|*:flash90_4x4_16*_tu.cu|*:flash90_long.cu|*:flash90_long_*_tu.cu) heavy+=("$x") ;;
-        *:denoisegemm90_tu.cu|*:denoisegemm90_b_tu.cu|*:tok90_tu.cu|*:tok90_e8_tu.cu|*:tok90_hot_tu.cu|*:tok90_vt8_tu.cu|*:tok90_hot_vt8_tu.cu|*:gout90_tu.cu|*:gout90_bias_tu.cu|*:gout90_gin_tu.cu|*:gout90_gin_bias_tu.cu|*:tout90_tu.cu|*:flash90_keepkv_tu.cu|*:flash90_4x2_16_tu.cu|*:opmfused90_tu.cu|*:ofold_flash80_tu.cu|af2:relax_lib.cu)
+        *:denoisegemm90_tu.cu|*:denoisegemm90_b_tu.cu|*:denoisegemm90_c_tu.cu|*:tok90_tu.cu|*:tok90_e8_tu.cu|*:tok90_hot_tu.cu|*:tok90_vt8_tu.cu|*:tok90_hot_vt8_tu.cu|*:gout90_tu.cu|*:gout90_bias_tu.cu|*:gout90_gin_tu.cu|*:gout90_gin_bias_tu.cu|*:tout90_tu.cu|*:flash90_keepkv_tu.cu|*:flash90_4x2_16_tu.cu|*:opmfused90_tu.cu|*:ofold_flash80_tu.cu|af2:relax_lib.cu)
           med+=("$x") ;;
         *) rest+=("$x") ;;
       esac
@@ -1439,11 +1439,9 @@ for port in "${ports[@]}"; do
       for x in ${ordered[@]+"${ordered[@]}"}; do
         s=0
         case "${x##*/}" in
-          kshard5_tu.cu) s=75 ;;
-          kshard1_tu.cu|kshard4_tu.cu) s=65 ;;
-          denoisegemm90_tu.cu|kshard3_tu.cu|kshard6_tu.cu) s=60 ;;
-          denoisegemm90_b_tu.cu|kshard2_tu.cu|tok90_hot_tu.cu) s=55 ;;
-          evoformer_driver_tu.cu|ginw90_many_tu.cu|heads_driver_tu.cu|kshard7_tu.cu|kshard10_tu.cu|kshard11_tu.cu|kshard12_tu.cu|ofold_driver_tu.cu|pair_driver_tu.cu) s=45 ;;
+          kshard5_tu.cu) s=60 ;;
+          kshard1_tu.cu|kshard2_tu.cu|kshard3_tu.cu|kshard4_tu.cu|kshard6_tu.cu|kshard12_tu.cu|tok90_hot_tu.cu) s=55 ;;
+          denoisegemm90_tu.cu|denoisegemm90_b_tu.cu|denoisegemm90_c_tu.cu|evoformer_driver_tu.cu|ginw90_many_tu.cu|heads_driver_tu.cu|kshard7_tu.cu|kshard10_tu.cu|kshard11_tu.cu|ofold_driver_tu.cu|pair_driver_tu.cu) s=45 ;;
           atom90_tu.cu|diffusion_driver_tu.cu|flash90_4x4_16_gated_exact_tu.cu|flash90_4x4_8_hot_tu.cu|flash90_d32_tu.cu|tok90_tu.cu) s=40 ;;
           flash90_4x4_16_l64_tu.cu|flash90_d64_tu.cu|ginw90_tu.cu|gout90_bias_tu.cu|gout90_gin_bias_tu.cu|tinw90_tu.cu|tout90_tu.cu|toutw90_tu.cu) s=35 ;;
           flash90_4x4_16_gated_tu.cu|flash90_4x4_16_l32_b_tu.cu|\
@@ -1517,7 +1515,7 @@ for port in "${ports[@]}"; do
           ofold_driver_tu.cu) unit_mib=1536 ;;
           kshard*_tu.cu)
             unit_mib=4608; case "$port" in ef2|msap) unit_mib=7168 ;; rfd4p) unit_mib=5632 ;; esac ;;
-          denoisegemm90_tu.cu|denoisegemm90_b_tu.cu|ef2gemm90_tu.cu|ef2gemm90_b_tu.cu|ginw90_tu.cu|ginw90_many_tu.cu) unit_mib=3072 ;;
+          denoisegemm90_tu.cu|denoisegemm90_b_tu.cu|denoisegemm90_c_tu.cu|ef2gemm90_tu.cu|ef2gemm90_b_tu.cu|ginw90_tu.cu|ginw90_many_tu.cu) unit_mib=3072 ;;
           flash90_4x4*|flash90_long*) unit_mib=2560 ;;
           *) unit_mib=1024 ;;
         esac

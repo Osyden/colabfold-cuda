@@ -1,10 +1,166 @@
 #!/usr/bin/env python3
 """Small source-only fixtures for dev/host_cut.py. No CUDA tools needed."""
 from pathlib import Path
+import os
+import re
 import tempfile
 import unittest
 
 import host_cut
+
+_INC_RE = re.compile(r'^[ \t]*#[ \t]*include[ \t]+"([^"]+)"', re.M)
+_KSHARD_RE = re.compile(r'/src/kshard\d+_tu\.cu$')
+
+
+def _strip_non_code(text):
+    """Replace comments, literals, and preprocessor directives with spaces."""
+    out, i, last, n = [], 0, 0, len(text)
+    search = host_cut._DIR_SCAN_RE.search
+    while i < n:
+        m = search(text, i)
+        if m is None:
+            break
+        i = m.start()
+        j = host_cut.skip(text, i)
+        if j:
+            out.append(text[last:i])
+            out.append(' ')
+            i = last = j
+            continue
+        i += 1
+    out.append(text[last:])
+    return ''.join(out)
+
+
+def _cut_inline_templates(text, device):
+    """Return {(namespace, name)} of inline/static template host functions cut by host_cut.cut()."""
+    found = set()
+    i = start = brace_depth = 0
+    n = len(text)
+    ns_stack, ns_depths = [], []
+    search = host_cut._CUT_RE.search
+    while i < n:
+        m = search(text, i)
+        if m is None:
+            break
+        i = m.start()
+        j = host_cut.skip(text, i)
+        if j:
+            if text[i] == '#' and not text.startswith('#if LF_BODY_', i):
+                start = j
+            i = j
+            continue
+        c = text[i]
+        if c == '(':
+            e = host_cut.closing(text, i, '(', ')')
+            i = n if e < 0 else e + 1
+            continue
+        if c == ';':
+            start = i + 1
+            i += 1
+            continue
+        if c == '}':
+            if ns_depths and ns_depths[-1] == brace_depth:
+                ns_depths.pop()
+                ns_stack.pop()
+            brace_depth -= 1
+            start = i + 1
+            i += 1
+            continue
+        if c != '{':
+            i += 1
+            continue
+        head = host_cut.strip_head(text[start:i])
+        nm = re.match(r'^(?:inline\s+)?namespace(?:\s+(\w+))?\s*$', head)
+        if nm or head == 'extern "C"':
+            brace_depth += 1
+            if nm and nm.group(1):
+                ns_stack.append(nm.group(1))
+                ns_depths.append(brace_depth)
+            i += 1
+            start = i
+            continue
+        e = host_cut.closing(text, i)
+        if e < 0:
+            break
+        body = text[i:e + 1]
+        small = (body.count('\n') < host_cut.SHORT and re.match(r'(static\s+)?template\b', head)
+                 or '\n' not in body and '(' not in body)
+        if host_cut.host_function(head, device) and not small and host_cut.declaration(body) is not None:
+            end_m = re.search(r'\)\s*(?:const|noexcept)?\s*$', head)
+            if end_m:
+                depth, p = 0, end_m.start()
+                while p >= 0:
+                    if head[p] == ')':
+                        depth += 1
+                    elif head[p] == '(':
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    p -= 1
+                prefix = head[:p] if p > 0 else ''
+                words = set(re.findall(r'\w+', prefix))
+                if 'template' in words and (words & {'inline', 'static'}):
+                    name_m = re.search(r'(\w+)\s*(?:<[^<>]*>)?\s*$', prefix)
+                    if name_m:
+                        found.add(('::'.join(ns_stack), name_m.group(1)))
+        i = start = e + 1
+    return found
+
+
+def find_uncut_h_cut_template_calls(root):
+    """Find <port>/src/*.h files reachable from a kshard that call an inline/static template cut from a .cuh."""
+    jobs = host_cut.collect_files(str(root))
+    files = {}
+    for rel in jobs:
+        p = rel.replace(os.sep, '/')
+        with open(os.path.join(root, rel), encoding='utf-8', errors='surrogateescape') as f:
+            files[p] = f.read()
+    device = host_cut.device_macros(files.values())
+    cut_cache, code_cache, ids_cache = {}, {}, {}
+    hits, seen = [], set()
+    for ks in sorted(p for p in files if _KSHARD_RE.search(p)):
+        reach, q = set(), [ks]
+        while q:
+            cur = q.pop()
+            if cur in reach or cur not in files:
+                continue
+            reach.add(cur)
+            d = os.path.dirname(cur)
+            for inc in _INC_RE.findall(files[cur]):
+                tgt = os.path.normpath(os.path.join(d, inc)).replace(os.sep, '/')
+                if tgt in files and tgt not in reach:
+                    q.append(tgt)
+        tmpls = {}
+        for p in sorted(reach):
+            if p.endswith('.cuh'):
+                if p not in cut_cache:
+                    cut_cache[p] = _cut_inline_templates(files[p], device)
+                for key in cut_cache[p]:
+                    tmpls.setdefault(key, p)
+        if not tmpls:
+            continue
+        for p in sorted(reach):
+            if not (p.endswith('.h') and '/src/' in p and p.split('/')[0] in host_cut.PORTS):
+                continue
+            if p not in code_cache:
+                code = _strip_non_code(files[p])
+                code_cache[p] = code
+                ids_cache[p] = set(re.findall(r'\w+', code))
+            code, ids = code_cache[p], ids_cache[p]
+            for (ns, fn), cp in sorted(tmpls.items()):
+                if fn not in ids or (p, ns, fn) in seen:
+                    continue
+                if ns:
+                    matched = bool(re.search(rf'\b{re.escape(ns)}::{re.escape(fn)}\s*(?:<|\()', code))
+                    if not matched and re.search(rf'\bnamespace\s+{re.escape(ns.split("::")[-1])}\b', code):
+                        matched = bool(re.search(rf'(?<!::)(?<!\.)(?<!->)\b{re.escape(fn)}\s*(?:<|\()', code))
+                else:
+                    matched = bool(re.search(rf'(?<!::)(?<!\.)(?<!->)\b{re.escape(fn)}\s*(?:<|\()', code))
+                if matched:
+                    seen.add((p, ns, fn))
+                    hits.append((p, f'{ns}::{fn}' if ns else fn, cp))
+    return hits
 
 
 class CutTests(unittest.TestCase):
@@ -220,6 +376,39 @@ class CutTests(unittest.TestCase):
             hdr.write_text('__global__ void k() {\n  g(2);\n}\n')
             host_cut.main(str(root), str(out))
             self.assertIn('g(2)', cut_hdr.read_text())
+
+    def test_uncut_h_calling_cut_inline_template_is_detected(self):
+        long_body = '{\n' + '  sink(i);\n' * host_cut.SHORT + '}\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'repo'
+            src = root / 'af3' / 'src'
+            src.mkdir(parents=True)
+            (src / 'helper.cuh').write_text(
+                f'namespace mj {{\ntemplate <class Fn>\ninline void forRanges(int i, Fn&& f) {long_body}}}\n'
+                f'namespace ptc {{\ntemplate <bool P = false>\nconst int* kMajor(int i) {long_body}}}\n'
+            )
+            (src / 'bad_host.h').write_text(
+                '#include "helper.cuh"\ninline void caller(int n) { mj::forRanges(n, []{}); }\n'
+            )
+            (src / 'ok_host.h').write_text(
+                '#include "helper.cuh"\ninline void callerOk(int n) { (void)ptc::kMajor(n); }\n'
+            )
+            (src / 'kshard1_tu.cu').write_text('#include "bad_host.h"\n#include "ok_host.h"\n')
+            hits = find_uncut_h_cut_template_calls(root)
+            self.assertEqual(hits, [('af3/src/bad_host.h', 'mj::forRanges', 'af3/src/helper.cuh')])
+            # Renaming the host header to .cuh lets host_cut.py strip the caller too.
+            (src / 'bad_host.h').rename(src / 'bad_host.cuh')
+            (src / 'kshard1_tu.cu').write_text('#include "bad_host.cuh"\n#include "ok_host.h"\n')
+            self.assertEqual(find_uncut_h_cut_template_calls(root), [])
+
+    def test_repo_no_uncut_h_calls_cut_inline_template(self):
+        repo = Path(__file__).resolve().parent.parent
+        hits = find_uncut_h_cut_template_calls(repo)
+        self.assertEqual(
+            hits, [],
+            'Uncut .h reachable from a kshard calls a cut inline/static template (rename to .cuh): '
+            + ', '.join(f'{h} -> {sym} ({cuh})' for h, sym, cuh in hits),
+        )
 
 
 if __name__ == '__main__':

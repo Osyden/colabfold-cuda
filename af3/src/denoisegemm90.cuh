@@ -5686,7 +5686,7 @@ f16TileHyb192_256WsPersistK(const __grid_constant__ F16HybP p)
 ;
 #endif
 
-#if LF_DG90_PART(2)
+#if LF_DG90_PART(3) || (LF_DG90_PART(2) && LF_DG90_EF2_ONLY)
 DG90_IMPL void launchF16ZeroY192(const half* x, const half* wKMajor, half* out, int M, int N, int K) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (LF_STRIP192_128 && (dgemm16HaccMask() & 1) && sms >= 132 && N == 3072 && K == 768 && M > 6720 && M <= 7040) {
@@ -7129,8 +7129,13 @@ inline void launchF16ZeroY192OutImpl(const F16Zy192P& p, int N, int K, float alp
 #define LF_OUT_ONE_WAVE 1      // (96-column output tiles where they make one wave: WARP's f16ZeroY1WgN96K and 2WgN96K, here with f32 sums)
 #endif
 #if LF_DG90_SPLIT_ZYOUT == 1
+#if defined(LF_DENOISEGEMM90_TU)
+bool tu_launchF16ZeroY192OutGo96(const half* x, const half* wKMajor, half* out, int M, int N, int K, float alpha, bool hacc, int sms, cudaStream_t stream, bool usePdl);
+void tu_launchF16ZeroY192OutZy(const half* x, const half* wKMajor, half* out, int M, int N, int K, float alpha, bool hacc, int sms, cudaStream_t stream, bool usePdl);
+#else
 bool launchF16ZeroY192OutGo96(const half* x, const half* wKMajor, half* out, int M, int N, int K, float alpha, bool hacc, int sms);
 void launchF16ZeroY192OutZy(const half* x, const half* wKMajor, half* out, int M, int N, int K, float alpha, bool hacc, int sms);
+#endif
 #endif
 #if LF_DG90_SPLIT_ZYOUT == 2
 bool launchF16ZeroY192OutGo96(const half* x, const half* wKMajor, half* out, int M, int N, int K, float alpha, bool hacc, int sms) {
@@ -7161,7 +7166,11 @@ DG90_IMPL void launchF16ZeroY192Out(const half* x, const half* wKMajor, half* ou
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static const int exact1wMask = 31;
 #if LF_DG90_SPLIT_ZYOUT == 1
+#if defined(LF_DENOISEGEMM90_TU)
+  if (tu_launchF16ZeroY192OutGo96(x, wKMajor, out, M, N, K, alpha, hacc, sms, STREAM, pdlOn())) return;
+#else
   if (launchF16ZeroY192OutGo96(x, wKMajor, out, M, N, K, alpha, hacc, sms)) return;
+#endif
 #else
   // 96-column tiles where eight of them a row of blocks still make one wave (132 SMs: to 1,024 rows by 64, 2,048 by 128)
   if (LF_OUT_ONE_WAVE && alpha == 1.f && N == 768 && (K == 768 || K == 1536) && (((uintptr_t)out & 15) == 0)) {
@@ -7224,7 +7233,11 @@ DG90_IMPL void launchF16ZeroY192Out(const half* x, const half* wKMajor, half* ou
     }
   }
 #if LF_DG90_SPLIT_ZYOUT == 1
+#if defined(LF_DENOISEGEMM90_TU)
+  tu_launchF16ZeroY192OutZy(x, wKMajor, out, M, N, K, alpha, hacc, sms, STREAM, pdlOn());
+#else
   launchF16ZeroY192OutZy(x, wKMajor, out, M, N, K, alpha, hacc, sms);
+#endif
 }
 #endif
 #endif
@@ -7524,7 +7537,7 @@ inline void launchSpTmaShape(const half* xComp, const uint32_t* meta, const half
   }
 }
 
-#if LF_DG90_PART(2) && !LF_DG90_EF2_ONLY
+#if LF_DG90_PART(3) && !LF_DG90_EF2_ONLY
 DG90_IMPL void launchF16SpDown(const half* xComp, const uint32_t* meta, const half* wKMajor, half* out, int M, int N, int K, bool hacc = true) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static const int spMode = 0; // 0=auto, 1=64x128, 2=128x128, 3=192x128, 4=192x192

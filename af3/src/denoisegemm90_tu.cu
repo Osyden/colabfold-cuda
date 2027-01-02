@@ -1,7 +1,9 @@
-// Separate translation unit (part 1: FP16 QKV/Out/ZeroY192Out/F16Ct) for Hopper denoiser GEMM kernels.
-// Part 2 (FP8, zy8out90, qkvw8, ZeroY192, SpDown, PackColW8/QuantRowE4) lives in denoisegemm90_b_tu.cu.
+// Separate translation unit (part 1: FP16 QKV/Out/F16Ct) for Hopper denoiser GEMM kernels.
+// Part 2 (FP8, zy8out90, qkvw8, PackColW8/QuantRowE4) lives in denoisegemm90_b_tu.cu;
+// Part 3 (ZeroY192Out Go96/Zy, ZeroY192, SpDown) lives in denoisegemm90_c_tu.cu.
 #define LF_DENOISEGEMM90_TU 1
 #define LF_DENOISEGEMM90_PART 1
+#define LF_DG90_SPLIT_ZYOUT 1
 #include "tu_common.cuh"
 
 namespace {

@@ -111,10 +111,6 @@ template __global__ void tri8::triInI8K<__nv_bfloat16, __nv_bfloat16, 512, 4, fa
 template __global__ void tri8::triInI8K<__nv_bfloat16, __nv_bfloat16, 512, 4, false, true>(float const*, float const*, float const*, float const*, unsigned char const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, RectMap, int);
 template __global__ void tri8::triInI8K<__nv_bfloat16, __nv_bfloat16, 512, 4, true, false>(float const*, float const*, float const*, float const*, unsigned char const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, RectMap, int);
 template __global__ void tri8::triInI8K<__nv_bfloat16, __nv_bfloat16, 512, 4, true, true>(float const*, float const*, float const*, float const*, unsigned char const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, RectMap, int);
-template __global__ void tri90::transIn90SRK<1024, false>(const __grid_constant__ tri90::TParams);
-template __global__ void tri90::transIn90SRK<1024, true>(const __grid_constant__ tri90::TParams);
-template __global__ void tri90::transIn90SRK<512, false>(const __grid_constant__ tri90::TParams);
-template __global__ void tri90::transIn90SRK<512, true>(const __grid_constant__ tri90::TParams);
 template __global__ void tri90::triIn90K<false, false, false, tri90::InEdgeParams>(const __grid_constant__ tri90::InEdgeParams);
 template __global__ void tri90::triIn90K<false, true, false, tri90::Params>(const __grid_constant__ tri90::Params);
 template __global__ void tri90::triIn90K<true, false, false, tri90::Params>(const __grid_constant__ tri90::Params);
@@ -165,10 +161,6 @@ template __global__ void widegemm80::lnRowsVecK<320, __nv_bfloat16>(__nv_bfloat1
 template __global__ void widegemm80::lnRowsVecK<384, __nv_bfloat16>(__nv_bfloat16 const*, __half*, unsigned long, float const*, float const*);
 template __global__ void widegemm80::lnRowsVecK<448, __nv_bfloat16>(__nv_bfloat16 const*, __half*, unsigned long, float const*, float const*);
 template __global__ void widegemm80::lnRowsVecK<512, __nv_bfloat16>(__nv_bfloat16 const*, __half*, unsigned long, float const*, float const*);
-#if LF_LIVE_UNITS_256_GRAN   // (the runtime-width transitions: 128-unit live granularity at 256 channels, ef2/src/live256_gran.h)
-template __global__ void tri90::transIn90SRK<0, false>(const __grid_constant__ tri90::TParams);
-template __global__ void tri90::transIn90SRK<0, true>(const __grid_constant__ tri90::TParams);
-#endif
 #if defined(LF_ESM2_FLASH) && LF_ESM2_FLASH   // (ESM2 Flash attention: plm/esm2.cuh)
 template __global__ void flashGridHalf<64, 4, false, 48, false, 1, false, false>(__half const*, __half const*, int, float const*, __half*, int, int, unsigned long, bool, float, float const*, unsigned long, unsigned long, unsigned long, unsigned long, int, int, int);
 template __global__ void flashGridHalf<64, 4, true, 48, false, 1, false, false>(__half const*, __half const*, int, float const*, __half*, int, int, unsigned long, bool, float, float const*, unsigned long, unsigned long, unsigned long, unsigned long, int, int, int);
